@@ -138,6 +138,21 @@ vcpkg_from_github(
         # http again: 0136's code check relaxed (own), upstream master's 90dae166b5.
         0158-http-status-reason-glued-to-code.patch
         0159-http-90dae166b5-Fix-shadowing.patch
+        # matroskadec/seek (own, upstreamable): a cue read failed on I/O is
+        # read again at the next seek; a generic search whose read failed
+        # fails the seek instead of landing short of it.
+        0160-matroskadec-retry-cues-read-after-io-failure.patch
+        0161-avformat-seek-generic-search-read-failure.patch
+        # hls (own): a VOD subtitle playlist starts at the media's segment and
+        # never asks for one ahead of it; a failed VOD subtitle segment is
+        # asked for once more. Probed by the subtitle_follow_media option.
+        0162-hls-vod-subtitle-playlist-follows-the-media.patch
+        # hls (own): a VOD playlist starts at the segment holding its
+        # #EXT-X-START (probed by vod_x_start); a VOD subtitle playlist's
+        # failed segments are tried on with a backoff up to 30 s (probed by
+        # subtitle_vod_retry_max).
+        0163-hls-vod-playlist-starts-at-its-x-start.patch
+        0164-hls-vod-subtitle-retries-back-off.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
