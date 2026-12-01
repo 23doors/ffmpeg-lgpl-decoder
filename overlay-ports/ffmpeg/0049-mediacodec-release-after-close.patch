@@ -10,3 +10,25 @@
                 "Releasing output buffer %zd (%p) ts=%"PRId64" on free() [%d pending]\n",
                 buffer->index, buffer, buffer->pts, atomic_load(&ctx->hw_buffer_count));
          ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, 0);
+--- a/libavcodec/mediacodec.c
++++ b/libavcodec/mediacodec.c
+@@ -92,7 +92,8 @@
+ 
+     if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
+         atomic_fetch_sub(&ctx->hw_buffer_count, 1);
+-        av_log(ctx->avctx, AV_LOG_DEBUG,
++        /* the frame can outlive the codec context, which ctx->avctx doesn't keep alive */
++        av_log(NULL, AV_LOG_DEBUG,
+                "Releasing output buffer %zd (%p) ts=%"PRId64" with render=%d [%d pending]\n",
+                buffer->index, buffer, buffer->pts, render, atomic_load(&ctx->hw_buffer_count));
+         return ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, render);
+@@ -108,7 +109,8 @@
+ 
+     if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
+         atomic_fetch_sub(&ctx->hw_buffer_count, 1);
+-        av_log(ctx->avctx, AV_LOG_DEBUG,
++        /* the frame can outlive the codec context, which ctx->avctx doesn't keep alive */
++        av_log(NULL, AV_LOG_DEBUG,
+                "Rendering output buffer %zd (%p) ts=%"PRId64" with time=%"PRId64" [%d pending]\n",
+                buffer->index, buffer, buffer->pts, time, atomic_load(&ctx->hw_buffer_count));
+         return ff_AMediaCodec_releaseOutputBufferAtTime(ctx->codec, buffer->index, time);
