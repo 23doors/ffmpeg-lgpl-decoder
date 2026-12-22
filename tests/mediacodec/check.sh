@@ -7,8 +7,9 @@
 # 0164) the flush-* checks fail (the old frame's release took the next
 # picture's buffer), the close-* ones (the release reached a stopped codec)
 # and stress; the others hold what the series did before: a frame of before
-# a flush leaves the codec alone, no lock is held in the codec's flush or a
-# dequeue, frames outlive their decoder, delay_flush=1, a failed init.
+# a flush leaves the codec alone, no lock is held in the codec's flush, a
+# dequeue or a release's debug log (whose callback may drop another frame),
+# frames outlive their decoder, delay_flush=1, a failed init.
 #
 # usage: tests/mediacodec/check.sh WORKDIR [CHECK...]
 set -u
@@ -20,7 +21,7 @@ if [ "$HERE/mcrelease.c" -nt "$W/mcrelease" ]; then
 fi
 CAP=$(command -v timeout || command -v gtimeout || true)
 FAIL=0
-CHECKS=${*:-flush-discard flush-timed flush-free close-discard close-timed close-free stale unlocked-flush unlocked-dequeue released after-close delay-flush init stress}
+CHECKS=${*:-flush-discard flush-timed flush-free close-discard close-timed close-free stale log-discard log-timed log-free unlocked-flush unlocked-dequeue released after-close delay-flush init stress}
 for build in mcrelease mcrelease-asan mcrelease-tsan; do
     echo "$build:"
     for c in $CHECKS; do

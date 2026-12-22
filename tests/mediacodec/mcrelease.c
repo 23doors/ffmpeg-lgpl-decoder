@@ -454,6 +454,43 @@ static int check_stale(void)
                   "releases of frames of before a flush don't reach the codec");
 }
 
+/* A log callback that drops another frame of the decoder while a release
+ * logs: no lock is held there (setup.sh's strict mutexes abort on one taken
+ * twice). */
+static AVFrame *drop_in_log;
+
+static void log_drops(void *avcl, int level, const char *fmt, va_list args)
+{
+    AVFrame *frame = drop_in_log;
+    int64_t outer = meant;
+
+    if (level <= AV_LOG_FATAL)
+        vfprintf(stderr, fmt, args); /* the strict mutexes' reason to abort */
+    if (!frame || !strstr(fmt, "output buffer"))
+        return;
+    drop_in_log = NULL;
+    drop(frame);
+    meant = outer;
+}
+
+static int check_log(enum How how)
+{
+    MediaCodecDecContext *s = open_decoder(0);
+    AVFrame *a = receive(s);
+    int dropped;
+
+    drop_in_log = receive(s);
+    av_log_set_callback(log_drops);
+    release(a, how);
+    drop(a);
+    av_log_set_callback(av_log_default_callback);
+    dropped = !drop_in_log;
+    ff_mediacodec_dec_close(&avctx, s);
+    return result(dropped && !fake.wrong && !fake.illegal && fake.rendered + fake.dropped == 2 &&
+                  fake.stops == 1 && fake.deletes == 1,
+                  "a log callback %s", dropped ? "can drop another frame of the decoder" : "never saw the release");
+}
+
 /* While the decode thread is in the codec's flush or a dequeue, a release
  * gets through: no lock is held there. */
 static int check_unlocked(enum Point point)
@@ -641,6 +678,9 @@ int main(int argc, char **argv)
     if (!strcmp(check, "close-timed"))      return check_close(TIMED);
     if (!strcmp(check, "close-free"))       return check_close(FREE);
     if (!strcmp(check, "stale"))            return check_stale();
+    if (!strcmp(check, "log-discard"))      return check_log(DISCARD);
+    if (!strcmp(check, "log-timed"))        return check_log(TIMED);
+    if (!strcmp(check, "log-free"))         return check_log(FREE);
     if (!strcmp(check, "unlocked-flush"))   return check_unlocked(IN_FLUSH);
     if (!strcmp(check, "unlocked-dequeue")) return check_unlocked(IN_DEQUEUE);
     if (!strcmp(check, "released"))         return check_released();

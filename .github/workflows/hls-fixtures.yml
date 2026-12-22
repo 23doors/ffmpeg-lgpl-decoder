@@ -1,7 +1,8 @@
 name: hls-fixtures
 
-# The pack's hls/http patches against tests/hls, and its matroskadec/seek ones
-# against tests/matroska: builds the portfile's patch
+# The pack's hls/http patches against tests/hls, its matroskadec/seek ones
+# against tests/matroska and its MediaCodec release one against
+# tests/mediacodec: builds the portfile's patch
 # series on the pinned FFmpeg as a minimal host build and runs the fixture
 # checks. Minutes, not the 13-target build.
 
@@ -16,12 +17,14 @@ on:
       - "overlay-ports/ffmpeg/**"
       - "tests/hls/**"
       - "tests/matroska/**"
+      - "tests/mediacodec/**"
   pull_request:
     paths:
       - ".github/workflows/hls-fixtures.yml"
       - "overlay-ports/ffmpeg/**"
       - "tests/hls/**"
       - "tests/matroska/**"
+      - "tests/mediacodec/**"
 
 permissions:
   contents: read
@@ -97,4 +100,41 @@ jobs:
         with:
           name: matroska-fixtures-logs
           path: ${{ runner.temp }}/matroska/out
+          if-no-files-found: ignore
+
+  mediacodec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl git nasm
+          # ThreadSanitizer doesn't start under more address randomization
+          sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Build the harness
+        shell: bash
+        env:
+          JOBS: "4"
+        run: |
+          set -euo pipefail
+          sh tests/mediacodec/setup.sh "${RUNNER_TEMP}/mediacodec"
+
+      - name: Run the checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tests/mediacodec/check.sh "${RUNNER_TEMP}/mediacodec"
+
+      - name: Upload the check logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: mediacodec-logs
+          path: ${{ runner.temp }}/mediacodec/*.err
           if-no-files-found: ignore
