@@ -1,0 +1,202 @@
+avcodec/mediacodec: don't release an output buffer across a flush
+
+A frame's output buffer is released on whatever thread drops or renders
+the frame, while the decode thread flushes the codec on a seek. Every
+release checks that the buffer's serial is still the codec's and then calls
+the codec, as two steps. A flush between them hands every index back to the
+codec, so the late call either throws an IllegalStateException or, when the
+codec has given the index to a new picture already, releases that one: it
+is shown in the old frame's place or dropped, and its own release fails.
+
+Closing has the same gap: a release counts itself out of hw_buffer_count
+before it calls the codec, so close could see no pending buffers and stop
+the codec under the last release.
+
+Hold a mutex from the serial check until the codec has taken the release,
+in av_mediacodec_release_buffer(), av_mediacodec_render_buffer_at_time()
+and the frame's free callback. The flush raises the serial and clears the
+count under it, and close reads the count under it. A release is then over
+before the codec is flushed or stopped, or sees the new serial and leaves
+the codec alone. The mutex is not held in the codec's flush, its stop or a
+dequeue, so neither side waits for more than one release call, and a
+release drops it before the unref that may free the context.
+delay_flush=1 still ignores the serial.
+
+Our own patch (upstream FFmpeg master has the same code); upstreamable.
+Checked by tests/mediacodec (without it flush-*, close-* and stress fail).
+
+diff --git a/libavcodec/mediacodec.c b/libavcodec/mediacodec.c
+index 9993329..54e4167 100644
+--- a/libavcodec/mediacodec.c
++++ b/libavcodec/mediacodec.c
+@@ -32,6 +32,7 @@
+ 
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/mem.h"
++#include "libavutil/thread.h"
+ 
+ #include "ffjni.h"
+ #include "mediacodecdec_common.h"
+@@ -89,34 +90,46 @@ int av_mediacodec_release_buffer(AVMediaCodecBuffer *buffer, int render)
+ {
+     MediaCodecDecContext *ctx = buffer->ctx;
+     int released = atomic_fetch_add(&buffer->released, 1);
++    int ret = 0;
++
++    if (released)
++        return 0;
+ 
+-    if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
++    ff_mutex_lock(&ctx->release_mutex);
++    if (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial)) {
+         atomic_fetch_sub(&ctx->hw_buffer_count, 1);
+         /* the frame can outlive the codec context, which ctx->avctx doesn't keep alive */
+         av_log(NULL, AV_LOG_DEBUG,
+                "Releasing output buffer %zd (%p) ts=%"PRId64" with render=%d [%d pending]\n",
+                buffer->index, buffer, buffer->pts, render, atomic_load(&ctx->hw_buffer_count));
+-        return ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, render);
++        ret = ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, render);
+     }
++    ff_mutex_unlock(&ctx->release_mutex);
+ 
+-    return 0;
++    return ret;
+ }
+ 
+ int av_mediacodec_render_buffer_at_time(AVMediaCodecBuffer *buffer, int64_t time)
+ {
+     MediaCodecDecContext *ctx = buffer->ctx;
+     int released = atomic_fetch_add(&buffer->released, 1);
++    int ret = 0;
++
++    if (released)
++        return 0;
+ 
+-    if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
++    ff_mutex_lock(&ctx->release_mutex);
++    if (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial)) {
+         atomic_fetch_sub(&ctx->hw_buffer_count, 1);
+         /* the frame can outlive the codec context, which ctx->avctx doesn't keep alive */
+         av_log(NULL, AV_LOG_DEBUG,
+                "Rendering output buffer %zd (%p) ts=%"PRId64" with time=%"PRId64" [%d pending]\n",
+                buffer->index, buffer, buffer->pts, time, atomic_load(&ctx->hw_buffer_count));
+-        return ff_AMediaCodec_releaseOutputBufferAtTime(ctx->codec, buffer->index, time);
++        ret = ff_AMediaCodec_releaseOutputBufferAtTime(ctx->codec, buffer->index, time);
+     }
++    ff_mutex_unlock(&ctx->release_mutex);
+ 
+-    return 0;
++    return ret;
+ }
+ 
+ #else
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index a2bc350..265ee86 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -270,6 +270,7 @@ static void ff_mediacodec_dec_unref(MediaCodecDecContext *s)
+             s->surface = NULL;
+         }
+ 
++        ff_mutex_destroy(&s->release_mutex);
+         av_freep(&s->codec_name);
+         av_freep(&s);
+     }
+@@ -281,13 +282,17 @@ static void mediacodec_buffer_release(void *opaque, uint8_t *data)
+     MediaCodecDecContext *ctx = buffer->ctx;
+     int released = atomic_load(&buffer->released);
+ 
+-    if (!released && (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial))) {
+-        atomic_fetch_sub(&ctx->hw_buffer_count, 1);
+-        /* the frame can outlive the codec context, which ctx->avctx doesn't keep alive */
+-        av_log(NULL, AV_LOG_DEBUG,
+-               "Releasing output buffer %zd (%p) ts=%"PRId64" on free() [%d pending]\n",
+-               buffer->index, buffer, buffer->pts, atomic_load(&ctx->hw_buffer_count));
+-        ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, 0);
++    if (!released) {
++        ff_mutex_lock(&ctx->release_mutex);
++        if (ctx->delay_flush || buffer->serial == atomic_load(&ctx->serial)) {
++            atomic_fetch_sub(&ctx->hw_buffer_count, 1);
++            /* the frame can outlive the codec context, which ctx->avctx doesn't keep alive */
++            av_log(NULL, AV_LOG_DEBUG,
++                   "Releasing output buffer %zd (%p) ts=%"PRId64" on free() [%d pending]\n",
++                   buffer->index, buffer, buffer->pts, atomic_load(&ctx->hw_buffer_count));
++            ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, 0);
++        }
++        ff_mutex_unlock(&ctx->release_mutex);
+     }
+ 
+     ff_mediacodec_dec_unref(ctx);
+@@ -726,10 +731,15 @@ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContex
+     s->draining = 0;
+     s->flushing = 0;
+     s->eos = 0;
+-    atomic_fetch_add(&s->serial, 1);
+-    atomic_init(&s->hw_buffer_count, 0);
+     s->current_input_buffer = -1;
+ 
++    /* the releases on their way into the codec first: after the flush their
++     * indexes can belong to new buffers */
++    ff_mutex_lock(&s->release_mutex);
++    atomic_fetch_add(&s->serial, 1);
++    atomic_store(&s->hw_buffer_count, 0);
++    ff_mutex_unlock(&s->release_mutex);
++
+     status = ff_AMediaCodec_flush(codec);
+     if (status < 0) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to flush codec\n");
+@@ -831,6 +841,12 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+     int ret;
+     int status;
+ 
++    ret = ff_mutex_init(&s->release_mutex, NULL);
++    if (ret) {
++        av_free(s);
++        return AVERROR(ret);
++    }
++
+     s->avctx = avctx;
+     atomic_init(&s->refcount, 1);
+     atomic_init(&s->hw_buffer_count, 0);
+@@ -1133,7 +1149,14 @@ int ff_mediacodec_dec_close(AVCodecContext *avctx, MediaCodecDecContext *s)
+         return 0;
+ 
+     if (s->codec) {
+-        if (atomic_load(&s->hw_buffer_count) == 0) {
++        int pending;
++
++        /* the last release may still be on its way into the codec */
++        ff_mutex_lock(&s->release_mutex);
++        pending = atomic_load(&s->hw_buffer_count);
++        ff_mutex_unlock(&s->release_mutex);
++
++        if (pending == 0) {
+             ff_AMediaCodec_stop(s->codec);
+             av_log(avctx, AV_LOG_DEBUG, "MediaCodec %p stopped\n", s->codec);
+         } else {
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+index 0ab2903..d1c21cc 100644
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -30,6 +30,7 @@
+ 
+ #include "libavutil/frame.h"
+ #include "libavutil/pixfmt.h"
++#include "libavutil/thread.h"
+ 
+ #include "avcodec.h"
+ #include "mediacodec_wrapper.h"
+@@ -40,6 +41,13 @@ typedef struct MediaCodecDecContext {
+     atomic_int refcount;
+     atomic_int hw_buffer_count;
+ 
++    /* Held from the check that an output buffer still belongs to the client
++     * through the codec call that releases it. A flush takes it to raise
++     * serial and close to decide on stop, so a release is over before
++     * either or skips the codec. Never held in the codec's flush or a
++     * dequeue: what it waits for is one releaseOutputBuffer. */
++    AVMutex release_mutex;
++
+     char *codec_name;
+ 
+     FFAMediaCodec *codec;

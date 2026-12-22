@@ -153,6 +153,10 @@ vcpkg_from_github(
         # subtitle_vod_retry_max).
         0163-hls-vod-playlist-starts-at-its-x-start.patch
         0164-hls-vod-subtitle-retries-back-off.patch
+        # mediacodec (own, upstreamable): an output buffer is released before
+        # a flush or a close, or not at all: never into the next picture's
+        # buffer.
+        0165-mediacodec-release-not-across-flush.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
