@@ -65,16 +65,18 @@ cert client client "$FROM" "$TO" ca "basicConstraints = CA:FALSE
 extendedKeyUsage = clientAuth
 $LOCAL"
 # signed by an intermediate the server does not send; its address (server.py's
-# plain http port, put in by PORT) never answers
-cert inter inter "$FROM" "$TO" ca 'basicConstraints = critical, CA:TRUE
+# plain http port, put in by PORT) gives it, or never answers. One each: the
+# system keeps an intermediate it once fetched.
+for k in nointer:inter.der nointer-hang:hang; do
+    name=${k%%:*}
+    cert "$name-ca" "$name-ca" "$FROM" "$TO" ca 'basicConstraints = critical, CA:TRUE
 keyUsage = critical, keyCertSign, cRLSign
 subjectKeyIdentifier = hash'
-openssl x509 -in inter.crt -outform DER -out inter.der
-for k in hang:nointer-hang inter.der:nointer; do
-    cert "${k#*:}" "${k#*:}" "$FROM" "$TO" inter "$SERVER
+    cert "$name" "$name" "$FROM" "$TO" "$name-ca" "$SERVER
 $LOCAL
-authorityInfoAccess = caIssuers;URI:http://127.0.0.1:$PORT/${k%%:*}"
+authorityInfoAccess = caIssuers;URI:http://127.0.0.1:$PORT/${k#*:}"
 done
+openssl x509 -in nointer-ca.crt -outform DER -out inter.der
 
 printf '[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n[dn]\nCN = localhost\n[ext]\n%s\n' "$LOCAL" > self.cnf
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -config self.cnf -keyout self.key -out self.crt
