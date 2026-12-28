@@ -1,8 +1,9 @@
 name: hls-fixtures
 
 # The pack's hls/http patches against tests/hls, its matroskadec/seek ones
-# against tests/matroska and its MediaCodec release one against
-# tests/mediacodec: builds the portfile's patch
+# against tests/matroska, its MediaCodec release one against
+# tests/mediacodec and its https ones against tests/tls (on Windows too, whose
+# system checks the certificates there): builds the portfile's patch
 # series on the pinned FFmpeg as a minimal host build and runs the fixture
 # checks. Minutes, not the 13-target build.
 
@@ -18,6 +19,7 @@ on:
       - "tests/hls/**"
       - "tests/matroska/**"
       - "tests/mediacodec/**"
+      - "tests/tls/**"
   pull_request:
     paths:
       - ".github/workflows/hls-fixtures.yml"
@@ -25,6 +27,7 @@ on:
       - "tests/hls/**"
       - "tests/matroska/**"
       - "tests/mediacodec/**"
+      - "tests/tls/**"
 
 permissions:
   contents: read
@@ -137,4 +140,84 @@ jobs:
         with:
           name: mediacodec-logs
           path: ${{ runner.temp }}/mediacodec/*.err
+          if-no-files-found: ignore
+
+  tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl git python3 openssl libssl-dev libxml2-dev pkg-config nasm
+
+      - name: Build the harness
+        shell: bash
+        env:
+          JOBS: "4"
+        run: |
+          set -euo pipefail
+          sh tests/tls/setup.sh "${RUNNER_TEMP}/tls"
+
+      - name: Run the checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tests/tls/check.sh "${RUNNER_TEMP}/tls"
+
+      - name: Upload the check logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: tls-logs
+          path: ${{ runner.temp }}/tls/out
+          if-no-files-found: ignore
+
+  # CryptoAPI checks the certificates: the harness as a MinGW build, the
+  # checks' authority put in the runner's own store
+  tls-windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      MSYSTEM: MINGW64
+      CHERE_INVOKING: "1"
+    defaults:
+      run:
+        # the runner's own MSYS2
+        shell: C:\msys64\usr\bin\bash.exe --login -e {0}
+    steps:
+      # the patches as they are, no CRLF
+      - shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          pacman -Sy --noconfirm --needed git make diffutils perl \
+              mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-openssl \
+              mingw-w64-x86_64-libxml2 mingw-w64-x86_64-python mingw-w64-x86_64-nasm
+
+      - name: Build the harness
+        env:
+          JOBS: "4"
+        run: |
+          sh tests/tls/setup.sh "$(cygpath -u "$RUNNER_TEMP")/tls"
+
+      - name: Run the checks
+        env:
+          SYSTEM_TRUSTS_CA: 'certutil.exe -f -addstore Root "$(cygpath -w "$1")"'
+        run: |
+          sh tests/tls/check.sh "$(cygpath -u "$RUNNER_TEMP")/tls"
+
+      - name: Upload the check logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: tls-windows-logs
+          path: ${{ runner.temp }}/tls/out
           if-no-files-found: ignore
