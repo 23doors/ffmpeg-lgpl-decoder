@@ -673,7 +673,7 @@ check_http_reply() { # 0141-0154: seeks, ends and ranged replies (June and Octob
     a=$((PORT + 1))
     URL=https://localhost:$a/range/file.ts
     runh short-seek "--tls" - -direct -debug -o http_proxy=http://127.0.0.1:$a \
-        -o multiple_requests=1 r:1000 s:50000 r:1000
+        -o multiple_requests=1 -o tls_verify=0 r:1000 s:50000 r:1000
     URL=
     tunnels=$(grep -c 'CONNECT ' "$OUT/short-seek.server.log")
     ! grep -q 'Soft-seeking' "$OUT/short-seek.log" && [ "$tunnels" = 2 ] &&

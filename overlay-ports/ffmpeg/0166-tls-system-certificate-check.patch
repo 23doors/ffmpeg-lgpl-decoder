@@ -1,0 +1,1162 @@
+avformat/tls_openssl: check the server's certificate as the system does
+
+Nothing checked an https server: tls_verify is 0 by default until lavf 63,
+and with 1 OpenSSL looks for its list of authorities where the build's
+OpenSSL was installed, a directory no phone, Mac or Windows PC has. So any
+server was accepted, whoever answered in its place: self-signed, expired,
+issued to another name.
+
+tls_verify now defaults to on for a client; a listener asks no client for
+one, as before, and DTLS (WebRTC peers show self-signed ones) stays as it
+was. Without ca_file the system decides, as for its own HTTPS clients:
+Security.framework on Apple, the app's TrustManager on Android (its network
+security configuration included), CryptoAPI on Windows. Elsewhere OpenSSL
+does with the distribution's list, read once per process; a system without
+one gets an error of its own, AVERROR_CERTIFICATE_STORE. OpenSSL checks the
+name in all of them. The system's check may ask the network and cannot be
+interrupted, so it runs on a thread of its own: the open ends at once when
+the caller interrupts it, and after 10 s in any case.
+
+A refusal is AVERROR_CERTIFICATE_REFUSED, logged with its reason. Asking
+again would be refused again, so http does not reconnect, hls and dash do
+not go on to the next segment or reload, and an hls open does not leave out
+an audio or video rendition for it (a subtitle one only loses its track).
+
+http takes ca_file and tls_verify and passes them on to the connections a
+demuxer opens (playlists, segments, keys), which got none of tls's options
+before.
+
+Our own patch. Checked by tests/tls (without it every bad server is read).
+
+diff --git a/configure b/configure
+index 4392b5c..2f0c96e 100755
+--- a/configure
++++ b/configure
+@@ -7509,6 +7509,17 @@ enabled openssl           && { { check_pkg_config openssl "openssl >= 3.0.0" ope
+                                check_lib openssl openssl/ssl.h DTLS_get_data_mtu -lssl -lcrypto ||
+                                check_lib openssl openssl/ssl.h DTLS_get_data_mtu -lssl -lcrypto -lws2_32 -lgdi32 ||
+                                die "ERROR: openssl (>= 1.1.1) not found"; }
++# the system's check of a server's certificate (libavformat/tls_system_trust.c)
++if enabled openssl; then
++    case $target_os in
++        darwin)
++            tls_protocol_extralibs="-framework CoreFoundation -framework Security"
++            ;;
++        mingw32*|mingw64*|win32|win64)
++            tls_protocol_extralibs="-lcrypt32"
++            ;;
++    esac
++fi
+ enabled pocketsphinx      && require_pkg_config pocketsphinx pocketsphinx pocketsphinx/pocketsphinx.h ps_init
+ enabled rkmpp             && { require_pkg_config rkmpp "rockchip_mpp >= 1.3.8" "rockchip/rk_mpi.h rockchip/mpp_buffer.h" "mpp_create mpp_buffer_sync_begin_f" &&
+                                { enabled libdrm ||
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index 125a6bd..2a68b61 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -717,7 +717,7 @@ OBJS-$(CONFIG_IPNS_GATEWAY_PROTOCOL)     += ipfsgateway.o
+ TLS-OBJS-$(CONFIG_GNUTLS)                += tls_gnutls.o
+ TLS-OBJS-$(CONFIG_LIBTLS)                += tls_libtls.o
+ TLS-OBJS-$(CONFIG_MBEDTLS)               += tls_mbedtls.o
+-TLS-OBJS-$(CONFIG_OPENSSL)               += tls_openssl.o
++TLS-OBJS-$(CONFIG_OPENSSL)               += tls_openssl.o tls_system_trust.o
+ TLS-OBJS-$(CONFIG_SECURETRANSPORT)       += tls_securetransport.o
+ TLS-OBJS-$(CONFIG_SCHANNEL)              += tls_schannel.o
+ OBJS-$(CONFIG_TLS_PROTOCOL)              += tls.o $(TLS-OBJS-yes)
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+index 57bd810..a4b1b7b 100644
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -994,7 +994,8 @@ void ffio_write_lines(AVIOContext *s, const unsigned char *buf, int size,
+ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+ {
+     const char *opts[] = {
+-        "headers", "headers_origin", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy", NULL };
++        "headers", "headers_origin", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy",
++        "ca_file", "tls_verify", NULL };
+     const char **opt = opts;
+     uint8_t *buf = NULL;
+     int ret = 0;
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index 68b1104..31bc6b6 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -110,6 +110,7 @@ struct representation {
+     int64_t cur_seg_size;
+     struct fragment *cur_seg;
+     int n_open_failures;            /* consecutive open_input failures since last good read */
++    int certificate_error;          /* its server's certificate was refused */
+ 
+     /* Currently active Media Initialization Section */
+     struct fragment *init_section;
+@@ -1832,6 +1833,8 @@ restart:
+ 
+         /* load/update Media Initialization Section, if any */
+         ret = update_init_section(v);
++        if (ff_is_certificate_error(ret))
++            v->certificate_error = ret;
+         if (ret)
+             goto end;
+ 
+@@ -1842,6 +1845,11 @@ restart:
+                 goto end;
+             }
+             av_log(v->parent, AV_LOG_WARNING, "Failed to open fragment of playlist\n");
++            /* The next fragments' would be refused as well. */
++            if (ff_is_certificate_error(ret)) {
++                v->certificate_error = ret;
++                goto end;
++            }
+             if (++v->n_open_failures > c->max_reload) {
+                 av_log(v->parent, AV_LOG_ERROR,
+                        "Reached max consecutive fragment open failures (%d), giving up\n",
+@@ -2275,6 +2283,9 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
+             ret = reopen_demux_for_component(s, cur);
+         }
+     }
++    /* Not the end of the media, as other failures are read. */
++    if (cur->certificate_error)
++        return cur->certificate_error;
+     return AVERROR_EOF;
+ }
+ 
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index c85cbde..292c76c 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -2085,16 +2085,17 @@ static int playlist_needed(struct playlist *pls)
+     return 0;
+ }
+ 
+-/* An error of the reader itself, not of the server or the network: running
+- * out of memory or an internal bug does not pass by waiting, and the
++/* An error that does not pass by waiting: one of the reader itself (out of
++ * memory, an internal bug) or a server whose certificate is refused. The
+  * playlist fails at once, be it a reload's or a segment's. */
+-static int error_is_local(int err)
++static int error_is_lasting(int err)
+ {
+-    return err == AVERROR(ENOMEM) || err == AVERROR_BUG || err == AVERROR_BUG2;
++    return err == AVERROR(ENOMEM) || err == AVERROR_BUG || err == AVERROR_BUG2 ||
++           ff_is_certificate_error(err);
+ }
+ 
+ /* A reload refused with a client error (4xx other than 429) will not pass on a
+- * retry: the playlist is gone or not ours to read; nor will a local error. A
++ * retry: the playlist is gone or not ours to read; nor will a lasting error. A
+  * network error, a timeout, a server error, an empty or cut answer (EOF) or a
+  * garbled one may. */
+ static int reload_error_is_transient(int err)
+@@ -2107,7 +2108,7 @@ static int reload_error_is_transient(int err)
+     case AVERROR_HTTP_OTHER_4XX:
+         return 0;
+     default:
+-        return !error_is_local(err);
++        return !error_is_lasting(err);
+     }
+ }
+ 
+@@ -2229,7 +2230,7 @@ check_segments:
+  * error is final on every playlist. */
+ static int segment_failure_is_final(HLSContext *c, struct playlist *v, int err)
+ {
+-    return error_is_local(err) || c->seg_skip == SEG_SKIP_NEVER ||
++    return error_is_lasting(err) || c->seg_skip == SEG_SKIP_NEVER ||
+            (c->seg_skip == SEG_SKIP_LIVE && v->finished) ||
+            (c->seg_skip == SEG_SKIP_LIVE &&
+             av_gettime_relative() - v->segment_error_time >= live_reload_timeout(v, c));
+@@ -2533,7 +2534,7 @@ static void subtitle_segment_failed(HLSContext *c, struct playlist *v,
+ {
+     if (!v->segment_error_time)
+         v->segment_error_time = start;
+-    if (error_is_local(ret) ||
++    if (error_is_lasting(ret) ||
+         (!v->finished &&
+          av_gettime_relative() - v->segment_error_time >= live_reload_timeout(v, c)))
+         v->read_error = ret;
+@@ -3453,7 +3454,9 @@ static int hls_read_header(AVFormatContext *s)
+             if ((ret = parse_playlist(c, pls->url, pls, NULL)) < 0) {
+                 av_log(s, AV_LOG_WARNING, "parse_playlist error %s [%s]\n", av_err2str(ret), pls->url);
+                 pls->broken = 1;
+-                if (c->n_playlists > 1)
++                /* without one refused for its certificate the film would play
++                 * with no word about its missing sound or picture */
++                if (c->n_playlists > 1 && (pls->is_subtitle || !ff_is_certificate_error(ret)))
+                     continue;
+                 return ret;
+             }
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 804ce44..141b679 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -95,6 +95,9 @@ typedef struct HTTPContext {
+     HTTPAuthState proxy_auth_state;
+     char *http_proxy;
+     char *headers;
++    /* The connection's TLS options, exported to those a demuxer opens. */
++    char *ca_file;
++    int tls_verify;
+     /* The origin (scheme://host:port) the custom headers are sent to. */
+     char *headers_origin;
+     int headers_origin_unknown_logged;
+@@ -187,6 +190,8 @@ static const AVOption http_options[] = {
+     { "http_proxy", "set HTTP proxy to tunnel through", OFFSET(http_proxy), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "headers", "set custom HTTP headers, can override built in default headers", OFFSET(headers), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "headers_origin", "the only origin (scheme://host[:port]) the custom headers are sent to; default: the opened URL's", OFFSET(headers_origin), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
++    { "ca_file", "Certificate Authority database file for https", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
++    { "tls_verify", "verify the https server's certificate", OFFSET(tls_verify), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, D | E },
+     { "content_type", "set a specific content type for the POST messages", OFFSET(content_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "user_agent", "override User-Agent header", OFFSET(user_agent), AV_OPT_TYPE_STRING, { .str = DEFAULT_USER_AGENT }, 0, 0, D },
+     { "referer", "override referer header", OFFSET(referer), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
+@@ -297,6 +302,19 @@ void ff_http_init_auth_state(URLContext *dest, const URLContext *src)
+            sizeof(HTTPAuthState));
+ }
+ 
++/* tls's options which http has too, to export them, and so took from the
++ * caller's: for a connection to s->location. */
++static int set_tls_options(const HTTPContext *s, AVDictionary **options)
++{
++    int ret;
++
++    if (s->ca_file && (ret = av_dict_set(options, "ca_file", s->ca_file, 0)) < 0)
++        return ret;
++    if (s->tls_verify >= 0 && (ret = av_dict_set_int(options, "tls_verify", s->tls_verify, 0)) < 0)
++        return ret;
++    return 0;
++}
++
+ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
+ {
+     const char *path, *proxy_path, *lower_proto = "tcp", *local_path;
+@@ -357,6 +375,8 @@ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
+             if (err < 0)
+                 goto end;
+         }
++        if ((err = set_tls_options(s, options)) < 0)
++            goto end;
+     } else if (strcmp(proto, "http")) {
+         err = AVERROR(EINVAL);
+         goto end;
+@@ -442,6 +462,10 @@ static int http_should_reconnect(HTTPContext *s, int err)
+         status_group = "5xx";
+         break;
+ 
++    case AVERROR_CERTIFICATE_REFUSED:
++    case AVERROR_CERTIFICATE_STORE:
++        return 0;
++
+     default:
+         return s->reconnect_on_network_error;
+     }
+@@ -876,8 +900,11 @@ static int http_listen(URLContext *h, const char *uri, int flags,
+     int port;
+     av_url_split(proto, sizeof(proto), NULL, 0, hostname, sizeof(hostname), &port,
+                  NULL, 0, uri);
+-    if (!strcmp(proto, "https"))
++    if (!strcmp(proto, "https")) {
+         lower_proto = "tls";
++        if ((ret = set_tls_options(s, options)) < 0)
++            goto fail;
++    }
+     ff_url_join(lower_url, sizeof(lower_url), lower_proto, NULL, hostname, port,
+                 NULL);
+     if ((ret = av_dict_set_int(options, "listen", s->listen, 0)) < 0)
+@@ -2302,6 +2329,8 @@ retry:
+         reconnect_delay = 1 + 2*reconnect_delay;
+         conn_attempts++;
+         seek_ret = http_seek_internal(h, target, SEEK_SET, 1);
++        if (ff_is_certificate_error(seek_ret))
++            return seek_ret;
+         if (seek_ret >= 0 && seek_ret != target) {
+             ffurl_closep(&s->hd);
+             av_log(h, AV_LOG_ERROR, "Failed to reconnect at %"PRIu64".\n", target);
+diff --git a/libavformat/tls.c b/libavformat/tls.c
+index 2cf0c99..3420cfd 100644
+--- a/libavformat/tls.c
++++ b/libavformat/tls.c
+@@ -61,6 +61,10 @@ int ff_tls_open_underlying(TLSShared *c, URLContext *parent, const char *uri, AV
+             c->listen = 1;
+     }
+ 
++    /* DTLS peers (WebRTC) show self-signed certificates. */
++    if (c->verify < 0)
++        c->verify = !c->listen && !c->is_dtls;
++
+     ff_url_join(buf, sizeof(buf), c->is_dtls ? "udp" : "tcp", NULL, (c->is_dtls && c->listen) ? "" : c->underlying_host, port, "%s", p);
+ 
+     hints.ai_flags = AI_NUMERICHOST;
+diff --git a/libavformat/tls.h b/libavformat/tls.h
+index 6c5f7bc..eb38bf4 100644
+--- a/libavformat/tls.h
++++ b/libavformat/tls.h
+@@ -68,17 +68,14 @@ typedef struct TLSShared {
+ 
+ #define TLS_OPTFL (AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_ENCODING_PARAM)
+ 
+-#if FF_API_NO_DEFAULT_TLS_VERIFY
+-#define TLS_VERIFY_DEFAULT 0
+-#else
+-#define TLS_VERIFY_DEFAULT 1
+-#endif
++/* A client checks the server, a listener no client, unless told to. */
++#define TLS_VERIFY_DEFAULT -1
+ 
+ #define FF_TLS_CLIENT_OPTIONS(pstruct, options_field) \
+     {"ca_file",    "Certificate Authority database file", offsetof(pstruct, options_field . ca_file),   AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
+     {"cafile",     "Certificate Authority database file", offsetof(pstruct, options_field . ca_file),   AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
+-    {"tls_verify", "Verify the peer certificate",         offsetof(pstruct, options_field . verify),    AV_OPT_TYPE_BOOL, { .i64 = TLS_VERIFY_DEFAULT }, 0, 1, .flags = TLS_OPTFL }, \
+-    {"verify",     "Verify the peer certificate",         offsetof(pstruct, options_field . verify),    AV_OPT_TYPE_BOOL, { .i64 = TLS_VERIFY_DEFAULT }, 0, 1, .flags = TLS_OPTFL }, \
++    {"tls_verify", "Verify the peer certificate",         offsetof(pstruct, options_field . verify),    AV_OPT_TYPE_BOOL, { .i64 = TLS_VERIFY_DEFAULT }, -1, 1, .flags = TLS_OPTFL }, \
++    {"verify",     "Verify the peer certificate",         offsetof(pstruct, options_field . verify),    AV_OPT_TYPE_BOOL, { .i64 = TLS_VERIFY_DEFAULT }, -1, 1, .flags = TLS_OPTFL }, \
+     {"cert_file",  "Certificate file",                    offsetof(pstruct, options_field . cert_file), AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
+     {"cert",       "Certificate file",                    offsetof(pstruct, options_field . cert_file), AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
+     {"key_file",   "Private key file",                    offsetof(pstruct, options_field . key_file),  AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+index ef12df7..9881bae 100644
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -26,6 +26,7 @@
+ #include "libavutil/random_seed.h"
+ #include "url.h"
+ #include "tls.h"
++#include "tls_system_trust.h"
+ #include "libavutil/opt.h"
+ 
+ #include <openssl/bio.h>
+@@ -420,6 +421,7 @@ typedef struct TLSContext {
+     SSL *ssl;
+     BIO_METHOD* url_bio_method;
+     int io_err;
++    TLSSystemTrust system_trust;
+     char error_message[256];
+     struct sockaddr_storage dest_addr;
+     socklen_t dest_addr_len;
+@@ -496,6 +498,24 @@ static int print_ssl_error(URLContext *h, int ret)
+     return averr;
+ }
+ 
++/* Why a failed handshake's certificate was not accepted, or 0 when it failed
++ * for another reason. */
++static int certificate_error(URLContext *h)
++{
++    TLSContext *c = h->priv_data;
++    long result = SSL_get_verify_result(c->ssl);
++
++    if (c->tls_shared.verify <= 0 || c->tls_shared.listen)
++        return 0;
++    if (c->system_trust.error < 0)
++        return c->system_trust.error;
++    if (result == X509_V_OK)
++        return 0;
++    av_log(h, AV_LOG_ERROR, "The certificate of %s: %s: %s\n", c->tls_shared.host,
++           av_err2str(AVERROR_CERTIFICATE_REFUSED), X509_verify_cert_error_string(result));
++    return AVERROR_CERTIFICATE_REFUSED;
++}
++
+ static int tls_close(URLContext *h)
+ {
+     TLSContext *c = h->priv_data;
+@@ -661,6 +681,12 @@ static av_cold int openssl_init_ca_key_cert(URLContext *h)
+     if (s->ca_file) {
+         if (!SSL_CTX_load_verify_locations(c->ctx, s->ca_file, NULL))
+             av_log(h, AV_LOG_ERROR, "SSL_CTX_load_verify_locations %s\n", openssl_get_error(c));
++    } else if (s->verify > 0 && !s->listen && !s->is_dtls) {
++        c->system_trust.log_ctx            = h;
++        c->system_trust.interrupt_callback = &h->interrupt_callback;
++        ret = ff_tls_set_system_trust(c->ctx, &c->system_trust);
++        if (ret < 0)
++            goto fail;
+     } else {
+         if (!SSL_CTX_set_default_verify_paths(c->ctx)) {
+             // Only log the failure but do not error out, as this is not fatal
+@@ -762,7 +788,7 @@ static int dtls_start(URLContext *h, const char *url, int flags, AVDictionary **
+     if (ret < 0) goto fail;
+ 
+     /* Note, this doesn't check that the peer certificate actually matches the requested hostname. */
+-    if (s->verify)
++    if (s->verify > 0)
+         SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+ 
+     if (s->use_srtp) {
+@@ -855,7 +881,7 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+     ret = openssl_init_ca_key_cert(h);
+     if (ret < 0) goto fail;
+ 
+-    if (s->verify)
++    if (s->verify > 0)
+         SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+     c->ssl = SSL_new(c->ctx);
+     if (!c->ssl) {
+@@ -876,8 +902,10 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+         int is_numeric_host = !getaddrinfo(s->host, NULL, &hints, &ai);
+         int ok;
+ 
+-        // By default OpenSSL does too lax wildcard matching
+-        SSL_set_hostflags(c->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++        // By default OpenSSL does too lax wildcard matching, and takes the subject's
++        // common name for a certificate without names, as no other client does any more
++        SSL_set_hostflags(c->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
++                                  X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+         if (is_numeric_host) {
+             void *addr = ai->ai_family == AF_INET6 ?
+                 (void *)&((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr :
+@@ -904,12 +932,18 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+         }
+     }
+     ret = s->listen ? SSL_accept(c->ssl) : SSL_connect(c->ssl);
+-    if (ret == 0) {
+-        av_log(h, AV_LOG_ERROR, "Unable to negotiate TLS/SSL session\n");
+-        ret = AVERROR(EIO);
+-        goto fail;
+-    } else if (ret < 0) {
+-        ret = print_ssl_error(h, ret);
++    if (ret <= 0) {
++        int cert_err = certificate_error(h);
++
++        if (cert_err < 0) {
++            ERR_clear_error();
++            ret = cert_err;
++        } else if (ret == 0) {
++            av_log(h, AV_LOG_ERROR, "Unable to negotiate TLS/SSL session\n");
++            ret = AVERROR(EIO);
++        } else {
++            ret = print_ssl_error(h, ret);
++        }
+         goto fail;
+     }
+ 
+diff --git a/libavformat/tls_system_trust.c b/libavformat/tls_system_trust.c
+new file mode 100644
+index 0000000..f5bbc24
+--- /dev/null
++++ b/libavformat/tls_system_trust.c
+@@ -0,0 +1,621 @@
++/*
++ * The operating system's check of a TLS server's certificate, for OpenSSL
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/* Before OpenSSL's headers, which undefine wincrypt.h's macros of the same
++ * names (X509_NAME). */
++#ifdef _WIN32
++#include <windows.h>
++#include <wincrypt.h>
++#include <wininet.h>
++#include <process.h>
++#endif
++
++#include "config.h"
++#include "config_components.h"
++
++#if defined(__APPLE__)
++#include <Security/Security.h>
++#elif defined(__ANDROID__) && CONFIG_JNI
++#include "libavcodec/ffjni.h"
++#endif
++
++#include <openssl/err.h>
++#include <openssl/x509v3.h>
++
++#include "libavutil/avstring.h"
++#include "libavutil/error.h"
++#include "libavutil/log.h"
++#include "libavutil/mem.h"
++#include "libavutil/thread.h"
++#include "libavutil/time.h"
++#include "avformat.h"
++#include "tls_system_trust.h"
++#include "url.h"
++
++#if defined(__APPLE__) || (defined(__ANDROID__) && CONFIG_JNI) || defined(_WIN32)
++
++/* The system's check may ask the network (a missing intermediate, Windows'
++ * list of authorities) and cannot be interrupted. So it runs on a thread of
++ * its own, which the opening thread leaves behind when the caller interrupts
++ * the open or this much time went by: whichever of the two is done last frees
++ * the check. */
++#define CHECK_TIMEOUT (10 * 1000000)
++#define INTERRUPT_POLL (50 * 1000)
++
++typedef struct TrustCheck {
++    STACK_OF(X509) *chain; /* the server's own certificate first */
++    char *host;            /* the name or address it was asked for by */
++    char reason[256];
++    int result;
++    int done;
++    int abandoned;
++    AVMutex mutex;
++    AVCond cond;
++} TrustCheck;
++
++#if defined(__APPLE__)
++
++static int ask_system(TrustCheck *check)
++{
++    CFMutableArrayRef certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++    CFStringRef host = CFStringCreateWithCString(NULL, check->host, kCFStringEncodingUTF8);
++    SecPolicyRef policy = host ? SecPolicyCreateSSL(true, host) : NULL;
++    SecTrustRef trust = NULL;
++    CFErrorRef error = NULL;
++    int ret = AVERROR_CERTIFICATE_REFUSED;
++
++    if (!certs || !policy) {
++        ret = AVERROR(ENOMEM);
++        goto end;
++    }
++    for (int i = 0; i < sk_X509_num(check->chain); i++) {
++        unsigned char *der = NULL;
++        int size = i2d_X509(sk_X509_value(check->chain, i), &der);
++        CFDataRef data = size > 0 ? CFDataCreate(NULL, der, size) : NULL;
++        SecCertificateRef cert = data ? SecCertificateCreateWithData(NULL, data) : NULL;
++
++        OPENSSL_free(der);
++        if (data)
++            CFRelease(data);
++        if (!cert) {
++            snprintf(check->reason, sizeof(check->reason), "the system cannot read it");
++            goto end;
++        }
++        CFArrayAppendValue(certs, cert);
++        CFRelease(cert);
++    }
++    if (SecTrustCreateWithCertificates(certs, policy, &trust) != errSecSuccess) {
++        ret = AVERROR_EXTERNAL;
++        goto end;
++    }
++
++    if (__builtin_available(macOS 10.14, iOS 12.0, tvOS 12.0, *)) {
++        if (SecTrustEvaluateWithError(trust, &error)) {
++            ret = 0;
++        } else if (error) {
++            CFStringRef text = CFErrorCopyDescription(error);
++            if (text)
++                CFStringGetCString(text, check->reason, sizeof(check->reason), kCFStringEncodingUTF8);
++            if (text)
++                CFRelease(text);
++        }
++    } else {
++        SecTrustResultType result = kSecTrustResultInvalid;
++        if (SecTrustEvaluate(trust, &result) == errSecSuccess &&
++            (result == kSecTrustResultUnspecified || result == kSecTrustResultProceed))
++            ret = 0;
++    }
++
++end:
++    if (error)
++        CFRelease(error);
++    if (trust)
++        CFRelease(trust);
++    if (policy)
++        CFRelease(policy);
++    if (host)
++        CFRelease(host);
++    if (certs)
++        CFRelease(certs);
++    return ret;
++}
++
++#elif defined(__ANDROID__)
++
++/* Whether the last JNI call threw; its exception is cleared and described. */
++static int threw(JNIEnv *env, TrustCheck *check)
++{
++    jthrowable exception = (*env)->ExceptionOccurred(env);
++    char *summary = NULL;
++
++    if (!exception)
++        return 0;
++    (*env)->ExceptionClear(env);
++    if (ff_jni_exception_get_summary(env, exception, &summary, NULL) >= 0 && summary)
++        av_strlcpy(check->reason, summary, sizeof(check->reason));
++    av_free(summary);
++    return 1;
++}
++
++/* The app's trust manager, as its own HTTPS clients use it (its network
++ * security configuration included), wrapped for a check by host name. */
++static jobject app_trust_manager(JNIEnv *env, TrustCheck *check)
++{
++    jclass factory_class, manager_class, extensions_class;
++    jobject algorithm, factory;
++    jobjectArray managers;
++    jmethodID method;
++
++    factory_class = (*env)->FindClass(env, "javax/net/ssl/TrustManagerFactory");
++    if (threw(env, check))
++        return NULL;
++    method = (*env)->GetStaticMethodID(env, factory_class, "getDefaultAlgorithm", "()Ljava/lang/String;");
++    if (threw(env, check))
++        return NULL;
++    algorithm = (*env)->CallStaticObjectMethod(env, factory_class, method);
++    if (threw(env, check))
++        return NULL;
++    method = (*env)->GetStaticMethodID(env, factory_class, "getInstance",
++                                       "(Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;");
++    if (threw(env, check))
++        return NULL;
++    factory = (*env)->CallStaticObjectMethod(env, factory_class, method, algorithm);
++    if (threw(env, check))
++        return NULL;
++    method = (*env)->GetMethodID(env, factory_class, "init", "(Ljava/security/KeyStore;)V");
++    if (threw(env, check))
++        return NULL;
++    (*env)->CallVoidMethod(env, factory, method, NULL);
++    if (threw(env, check))
++        return NULL;
++    method = (*env)->GetMethodID(env, factory_class, "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;");
++    if (threw(env, check))
++        return NULL;
++    managers = (*env)->CallObjectMethod(env, factory, method);
++    if (threw(env, check) || !managers)
++        return NULL;
++
++    manager_class = (*env)->FindClass(env, "javax/net/ssl/X509TrustManager");
++    if (threw(env, check))
++        return NULL;
++    extensions_class = (*env)->FindClass(env, "android/net/http/X509TrustManagerExtensions");
++    if (threw(env, check))
++        return NULL;
++    method = (*env)->GetMethodID(env, extensions_class, "<init>", "(Ljavax/net/ssl/X509TrustManager;)V");
++    if (threw(env, check))
++        return NULL;
++    for (jsize i = 0; i < (*env)->GetArrayLength(env, managers); i++) {
++        jobject manager = (*env)->GetObjectArrayElement(env, managers, i);
++        jobject extensions;
++
++        if (!(*env)->IsInstanceOf(env, manager, manager_class))
++            continue;
++        extensions = (*env)->NewObject(env, extensions_class, method, manager);
++        return threw(env, check) ? NULL : extensions;
++    }
++    return NULL;
++}
++
++/* The chain as an X509Certificate[]. */
++static jobjectArray java_chain(JNIEnv *env, TrustCheck *check)
++{
++    int nb = sk_X509_num(check->chain);
++    jclass factory_class, stream_class, cert_class;
++    jmethodID get_instance, generate, new_stream;
++    jobject factory;
++    jobjectArray chain;
++    jstring type;
++
++    factory_class = (*env)->FindClass(env, "java/security/cert/CertificateFactory");
++    if (threw(env, check))
++        return NULL;
++    stream_class = (*env)->FindClass(env, "java/io/ByteArrayInputStream");
++    if (threw(env, check))
++        return NULL;
++    cert_class = (*env)->FindClass(env, "java/security/cert/X509Certificate");
++    if (threw(env, check))
++        return NULL;
++    get_instance = (*env)->GetStaticMethodID(env, factory_class, "getInstance",
++                                             "(Ljava/lang/String;)Ljava/security/cert/CertificateFactory;");
++    if (threw(env, check))
++        return NULL;
++    generate = (*env)->GetMethodID(env, factory_class, "generateCertificate",
++                                   "(Ljava/io/InputStream;)Ljava/security/cert/Certificate;");
++    if (threw(env, check))
++        return NULL;
++    new_stream = (*env)->GetMethodID(env, stream_class, "<init>", "([B)V");
++    if (threw(env, check))
++        return NULL;
++    type = (*env)->NewStringUTF(env, "X.509");
++    if (threw(env, check))
++        return NULL;
++    factory = (*env)->CallStaticObjectMethod(env, factory_class, get_instance, type);
++    if (threw(env, check))
++        return NULL;
++    chain = (*env)->NewObjectArray(env, nb, cert_class, NULL);
++    if (threw(env, check))
++        return NULL;
++
++    for (int i = 0; i < nb; i++) {
++        unsigned char *der = NULL;
++        int size = i2d_X509(sk_X509_value(check->chain, i), &der);
++        jbyteArray bytes = size > 0 ? (*env)->NewByteArray(env, size) : NULL;
++        jobject stream, cert;
++
++        if (bytes)
++            (*env)->SetByteArrayRegion(env, bytes, 0, size, (const jbyte *)der);
++        OPENSSL_free(der);
++        if (threw(env, check) || !bytes)
++            return NULL;
++        stream = (*env)->NewObject(env, stream_class, new_stream, bytes);
++        if (threw(env, check))
++            return NULL;
++        cert = (*env)->CallObjectMethod(env, factory, generate, stream);
++        if (threw(env, check))
++            return NULL;
++        (*env)->SetObjectArrayElement(env, chain, i, cert);
++        if (threw(env, check))
++            return NULL;
++        (*env)->DeleteLocalRef(env, cert);
++        (*env)->DeleteLocalRef(env, stream);
++        (*env)->DeleteLocalRef(env, bytes);
++    }
++    return chain;
++}
++
++static int ask_system(TrustCheck *check)
++{
++    JNIEnv *env = ff_jni_get_env(NULL);
++    jobject manager;
++    jobjectArray chain;
++    jmethodID method;
++    jstring key_type, host;
++    int ret = AVERROR_CERTIFICATE_STORE;
++
++    if (!env || (*env)->PushLocalFrame(env, 32) < 0) {
++        if (env)
++            (*env)->ExceptionClear(env);
++        snprintf(check->reason, sizeof(check->reason), "no Java VM to ask Android with");
++        return ret;
++    }
++
++    manager = app_trust_manager(env, check);
++    if (!manager)
++        goto end;
++
++    ret = AVERROR_CERTIFICATE_REFUSED;
++    /* Android checks the chain, not what the certificate is for. */
++    if (X509_check_purpose(sk_X509_value(check->chain, 0), X509_PURPOSE_SSL_SERVER, 0) != 1) {
++        snprintf(check->reason, sizeof(check->reason), "not a server's certificate");
++        goto end;
++    }
++    chain = java_chain(env, check);
++    if (!chain)
++        goto end;
++    key_type = (*env)->NewStringUTF(env, "GENERIC");
++    if (threw(env, check))
++        goto end;
++    host = (*env)->NewStringUTF(env, check->host);
++    if (threw(env, check))
++        goto end;
++    method = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, manager), "checkServerTrusted",
++                                 "([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/lang/String;)Ljava/util/List;");
++    if (threw(env, check))
++        goto end;
++    (*env)->CallObjectMethod(env, manager, method, chain, key_type, host);
++    if (!threw(env, check))
++        ret = 0;
++
++end:
++    (*env)->PopLocalFrame(env, NULL);
++    return ret;
++}
++
++#elif defined(_WIN32)
++
++static int ask_system(TrustCheck *check)
++{
++    static const LPCSTR server_auth[] = { szOID_PKIX_KP_SERVER_AUTH };
++    HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
++    PCCERT_CONTEXT leaf = NULL;
++    PCCERT_CHAIN_CONTEXT chain = NULL;
++    CERT_CHAIN_PARA para = { .cbSize = sizeof(para) };
++    /* OpenSSL checked the name (check_name()). */
++    SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl_para = {
++        .cbSize = sizeof(ssl_para),
++        .dwAuthType = AUTHTYPE_SERVER,
++        .fdwChecks = SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
++    };
++    CERT_CHAIN_POLICY_PARA policy_para = { .cbSize = sizeof(policy_para) };
++    CERT_CHAIN_POLICY_STATUS status = { .cbSize = sizeof(status) };
++    int ret = AVERROR_CERTIFICATE_REFUSED;
++
++    if (!store)
++        return AVERROR(ENOMEM);
++    for (int i = 0; i < sk_X509_num(check->chain); i++) {
++        unsigned char *der = NULL;
++        int size = i2d_X509(sk_X509_value(check->chain, i), &der);
++        BOOL added = size > 0 &&
++            CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, der, size,
++                                             CERT_STORE_ADD_ALWAYS, i ? NULL : &leaf);
++        OPENSSL_free(der);
++        if (!added) {
++            snprintf(check->reason, sizeof(check->reason), "the system cannot read it");
++            goto end;
++        }
++    }
++
++    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
++    para.RequestedUsage.Usage.cUsageIdentifier = 1;
++    para.RequestedUsage.Usage.rgpszUsageIdentifier = (LPSTR *)server_auth;
++    policy_para.pvExtraPolicyPara = &ssl_para;
++    if (!CertGetCertificateChain(NULL, leaf, NULL, store, &para, 0, NULL, &chain) ||
++        !CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policy_para, &status)) {
++        snprintf(check->reason, sizeof(check->reason), "the system's check failed (0x%08lx)", GetLastError());
++        ret = AVERROR_EXTERNAL;
++        goto end;
++    }
++    if (!status.dwError)
++        ret = 0;
++    else if (status.dwError == CERT_E_EXPIRED)
++        snprintf(check->reason, sizeof(check->reason), "expired or not yet valid");
++    else if (status.dwError == CERT_E_UNTRUSTEDROOT || status.dwError == CERT_E_CHAINING)
++        snprintf(check->reason, sizeof(check->reason), "no authority the system trusts signed it");
++    else
++        snprintf(check->reason, sizeof(check->reason), "0x%08lx", status.dwError);
++
++end:
++    if (chain)
++        CertFreeCertificateChain(chain);
++    if (leaf)
++        CertFreeCertificateContext(leaf);
++    CertCloseStore(store, 0);
++    return ret;
++}
++
++#endif
++
++static void free_check(TrustCheck *check)
++{
++    sk_X509_pop_free(check->chain, X509_free);
++    av_free(check->host);
++    ff_cond_destroy(&check->cond);
++    ff_mutex_destroy(&check->mutex);
++    av_free(check);
++}
++
++#ifdef _WIN32
++static unsigned __stdcall check_thread(void *arg)
++#else
++static void *check_thread(void *arg)
++#endif
++{
++    TrustCheck *check = arg;
++    int result = ask_system(check);
++    int abandoned;
++
++    ERR_clear_error();
++    ff_mutex_lock(&check->mutex);
++    check->result = result;
++    check->done = 1;
++    abandoned = check->abandoned;
++    ff_cond_signal(&check->cond);
++    ff_mutex_unlock(&check->mutex);
++    if (abandoned)
++        free_check(check);
++    return 0;
++}
++
++static int start_check(TrustCheck *check)
++{
++#ifdef _WIN32
++    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, check_thread, check, 0, NULL);
++
++    if (!thread)
++        return AVERROR(EAGAIN);
++    CloseHandle(thread);
++    return 0;
++#else
++    pthread_attr_t attr;
++    pthread_t thread;
++    int ret = pthread_attr_init(&attr);
++
++    if (ret)
++        return AVERROR(ret);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    ret = pthread_create(&thread, &attr, check_thread, check);
++    pthread_attr_destroy(&attr);
++    return AVERROR(ret);
++#endif
++}
++
++/* Waits for the check, which is not the caller's any more afterwards. */
++static int wait_for_check(TrustCheck *check, const AVIOInterruptCB *interrupt_callback,
++                          char *reason, size_t reason_size)
++{
++    int64_t deadline = av_gettime_relative() + CHECK_TIMEOUT;
++    int ret = 0, done;
++
++    ff_mutex_lock(&check->mutex);
++    while (!check->done && !ret) {
++        int64_t until = av_gettime() + INTERRUPT_POLL;
++        struct timespec ts = { .tv_sec  = until / 1000000,
++                               .tv_nsec = until % 1000000 * 1000 };
++
++        ff_cond_timedwait(&check->cond, &check->mutex, &ts);
++        if (check->done)
++            break;
++        /* The callback is the caller's code: not under the lock. */
++        ff_mutex_unlock(&check->mutex);
++        if (ff_check_interrupt((AVIOInterruptCB *)interrupt_callback))
++            ret = AVERROR_EXIT;
++        else if (av_gettime_relative() >= deadline) /* no try is worth another wait */
++            ret = AVERROR_CERTIFICATE_REFUSED;
++        ff_mutex_lock(&check->mutex);
++    }
++    done = check->done;
++    if (done) {
++        ret = check->result;
++        av_strlcpy(reason, check->reason, reason_size);
++    } else if (ret == AVERROR_CERTIFICATE_REFUSED) {
++        snprintf(reason, reason_size, "the system did not check it in %d s", CHECK_TIMEOUT / 1000000);
++    }
++    check->abandoned = 1;
++    ff_mutex_unlock(&check->mutex);
++    if (done)
++        free_check(check);
++    return ret;
++}
++
++/* The name or address the caller asked for: OpenSSL checks it only in the
++ * verification this replaces, and Android's and Windows' check leaves it to
++ * the caller. */
++static int check_name(X509_STORE_CTX *store_ctx, X509 *cert, char **expected)
++{
++    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(store_ctx);
++    const char *host = X509_VERIFY_PARAM_get0_host(param, 0);
++    char *address;
++    int ok;
++
++    if (host) {
++        ok = X509_check_host(cert, host, 0, X509_VERIFY_PARAM_get_hostflags(param), NULL) == 1;
++        *expected = av_strdup(host);
++        return ok;
++    }
++    address = X509_VERIFY_PARAM_get1_ip_asc(param);
++    ok = address && X509_check_ip_asc(cert, address, 0) == 1;
++    *expected = av_strdup(address ? address : "");
++    OPENSSL_free(address);
++    return ok;
++}
++
++static int verify_certificate(X509_STORE_CTX *store_ctx, void *arg)
++{
++    TLSSystemTrust *trust = arg;
++    X509 *cert = X509_STORE_CTX_get0_cert(store_ctx);
++    STACK_OF(X509) *sent = X509_STORE_CTX_get0_untrusted(store_ctx);
++    TrustCheck *check;
++    char reason[256] = "";
++    char *host = NULL;
++    int ret;
++
++    if (!check_name(store_ctx, cert, &host)) {
++        snprintf(reason, sizeof(reason), "issued to another name");
++        ret = AVERROR_CERTIFICATE_REFUSED;
++        goto end;
++    }
++
++    check = av_mallocz(sizeof(*check));
++    if (!check || !host) {
++        av_free(check);
++        ret = AVERROR(ENOMEM);
++        goto end;
++    }
++    ff_mutex_init(&check->mutex, NULL);
++    ff_cond_init(&check->cond, NULL);
++    check->host = av_strdup(host);
++    check->chain = X509_chain_up_ref(sent);
++    if (!check->host || !check->chain) {
++        free_check(check);
++        ret = AVERROR(ENOMEM);
++        goto end;
++    }
++    ret = start_check(check);
++    if (ret < 0) {
++        free_check(check);
++        goto end;
++    }
++    ret = wait_for_check(check, trust->interrupt_callback, reason, sizeof(reason));
++
++end:
++    if (ret < 0 && ret != AVERROR_EXIT)
++        av_log(trust->log_ctx, AV_LOG_ERROR, "The certificate of %s: %s%s%s\n",
++               host ? host : "the server", av_err2str(ret), reason[0] ? ": " : "", reason);
++    av_free(host);
++    trust->error = ret;
++    X509_STORE_CTX_set_error(store_ctx, ret < 0 ? X509_V_ERR_APPLICATION_VERIFICATION : X509_V_OK);
++    return ret >= 0;
++}
++
++int ff_tls_set_system_trust(SSL_CTX *ctx, TLSSystemTrust *trust)
++{
++    SSL_CTX_set_cert_verify_callback(ctx, verify_certificate, trust);
++    return 0;
++}
++
++#else
++
++/* Where distributions keep their list, for those that do not at OpenSSL's
++ * own place (/etc/ssl/cert.pem and /etc/ssl/certs, with hashed names). */
++static const char *const ca_lists[] = {
++    "/etc/ssl/certs/ca-certificates.crt",                /* Debian, Ubuntu (and snaps on their base), Arch, Gentoo */
++    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* Fedora, RHEL */
++    "/etc/pki/tls/certs/ca-bundle.crt",                  /* older Fedora, RHEL */
++    "/etc/ssl/ca-bundle.pem",                            /* openSUSE */
++    "/etc/ssl/certs/ca-bundle.crt",                      /* NixOS */
++    "/etc/ssl/cert.pem",                                 /* Alpine, the BSDs */
++    "/usr/local/share/certs/ca-root-nss.crt",            /* FreeBSD's package */
++};
++
++/* The list is read once in the process, not for every connection. */
++static AVMutex system_store_mutex = AV_MUTEX_INITIALIZER;
++static X509_STORE *system_store;
++
++static X509_STORE *load_system_store(void)
++{
++    X509_STORE *store = X509_STORE_new();
++
++    if (!store)
++        return NULL;
++    /* SSL_CERT_FILE and SSL_CERT_DIR included */
++    X509_STORE_set_default_paths(store);
++    if (!sk_X509_OBJECT_num(X509_STORE_get0_objects(store)) && !getenv("SSL_CERT_FILE")) {
++        for (int i = 0; i < FF_ARRAY_ELEMS(ca_lists); i++)
++            if (X509_STORE_load_locations(store, ca_lists[i], NULL))
++                break;
++    }
++    ERR_clear_error();
++    if (!sk_X509_OBJECT_num(X509_STORE_get0_objects(store)) && !getenv("SSL_CERT_DIR")) {
++        X509_STORE_free(store);
++        return NULL;
++    }
++    return store;
++}
++
++int ff_tls_set_system_trust(SSL_CTX *ctx, TLSSystemTrust *trust)
++{
++    int ret = 0;
++
++    ff_mutex_lock(&system_store_mutex);
++    if (!system_store)
++        system_store = load_system_store();
++    if (system_store)
++        SSL_CTX_set1_verify_cert_store(ctx, system_store);
++    else
++        ret = AVERROR_CERTIFICATE_STORE;
++    ff_mutex_unlock(&system_store_mutex);
++    if (ret < 0)
++        av_log(trust->log_ctx, AV_LOG_ERROR,
++               "This system has no list of certificate authorities where it was looked for "
++               "(the ca-certificates package, SSL_CERT_FILE): no https server can be checked\n");
++    return ret;
++}
++
++#endif
+diff --git a/libavformat/tls_system_trust.h b/libavformat/tls_system_trust.h
+new file mode 100644
+index 0000000..3d4f1d2
+--- /dev/null
++++ b/libavformat/tls_system_trust.h
+@@ -0,0 +1,49 @@
++/*
++ * The operating system's check of a TLS server's certificate, for OpenSSL
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVFORMAT_TLS_SYSTEM_TRUST_H
++#define AVFORMAT_TLS_SYSTEM_TRUST_H
++
++#include <openssl/ssl.h>
++
++#include "avio.h"
++
++typedef struct TLSSystemTrust {
++    void *log_ctx;
++    const AVIOInterruptCB *interrupt_callback;
++    /* Why the check did not accept the server: AVERROR_CERTIFICATE_REFUSED,
++     * AVERROR_CERTIFICATE_STORE, AVERROR_EXIT when it was interrupted,
++     * AVERROR(ETIMEDOUT); 0 while it has not refused one. */
++    int error;
++} TLSSystemTrust;
++
++/**
++ * Have ctx's handshakes check the server's certificate as the operating
++ * system's own HTTPS clients do: Apple's Security framework, Android's
++ * TrustManager, Windows' CryptoAPI, and elsewhere OpenSSL with the
++ * distribution's list of authorities. The name or address the SSL is set to
++ * expect (SSL_set1_host(), X509_VERIFY_PARAM_set1_ip()) is checked as well.
++ *
++ * @param trust must outlive ctx's handshakes
++ * @return 0, or AVERROR_CERTIFICATE_STORE when the system has no list
++ */
++int ff_tls_set_system_trust(SSL_CTX *ctx, TLSSystemTrust *trust);
++
++#endif /* AVFORMAT_TLS_SYSTEM_TRUST_H */
+diff --git a/libavformat/url.h b/libavformat/url.h
+index 0784d77..f2ac9fb 100644
+--- a/libavformat/url.h
++++ b/libavformat/url.h
+@@ -27,6 +27,7 @@
+ #include "avio.h"
+ 
+ #include "libavutil/dict.h"
++#include "libavutil/error.h"
+ #include "libavutil/log.h"
+ 
+ #define URL_PROTOCOL_FLAG_NESTED_SCHEME 1 /*< The protocol name can be the first part of a nested protocol scheme */
+@@ -416,4 +417,13 @@ int ffurl_move(const char *url_src, const char *url_dst);
+  */
+ int ffurl_delete(const char *url);
+ 
++/**
++ * Whether a connection failed on the server's certificate: asking again would
++ * fail the same way.
++ */
++static inline int ff_is_certificate_error(int err)
++{
++    return err == AVERROR_CERTIFICATE_REFUSED || err == AVERROR_CERTIFICATE_STORE;
++}
++
+ #endif /* AVFORMAT_URL_H */
+diff --git a/libavutil/error.c b/libavutil/error.c
+index 2c9f002..84c3cb2 100644
+--- a/libavutil/error.c
++++ b/libavutil/error.c
+@@ -52,6 +52,8 @@
+     E(INPUT_AND_OUTPUT_CHANGED, "Input and output changed")                                     \
+     E(HTTP_BAD_REQUEST,         "Server returned 400 Bad Request")                              \
+     E(HTTP_UNAUTHORIZED,        "Server returned 401 Unauthorized (authorization failed)")      \
++    E(CERTIFICATE_REFUSED,      "The server's certificate is not trusted")                     \
++    E(CERTIFICATE_STORE,        "No trusted certificate authorities found")                     \
+     E(HTTP_FORBIDDEN,           "Server returned 403 Forbidden (access denied)")                \
+     E(HTTP_NOT_FOUND,           "Server returned 404 Not Found")                                \
+     E(HTTP_TOO_MANY_REQUESTS,   "Server returned 429 Too Many Requests")                        \
+diff --git a/libavutil/error.h b/libavutil/error.h
+index 1efa86c..57d95f8 100644
+--- a/libavutil/error.h
++++ b/libavutil/error.h
+@@ -74,6 +74,9 @@
+ #define AVERROR_EXPERIMENTAL       (-0x2bb2afa8) ///< Requested feature is flagged experimental. Set strict_std_compliance if you really want to use it.
+ #define AVERROR_INPUT_CHANGED      (-0x636e6701) ///< Input changed between calls. Reconfiguration is required. (can be OR-ed with AVERROR_OUTPUT_CHANGED)
+ #define AVERROR_OUTPUT_CHANGED     (-0x636e6702) ///< Output changed between calls. Reconfiguration is required. (can be OR-ed with AVERROR_INPUT_CHANGED)
++/* TLS certificate errors */
++#define AVERROR_CERTIFICATE_REFUSED FFERRTAG(0xF8,'C','R','T') ///< The server's certificate is not trusted, expired or for another name
++#define AVERROR_CERTIFICATE_STORE  FFERRTAG(0xF8,'C','A','S') ///< The system has no list of trusted authorities to check a certificate with
+ /* HTTP & RTSP errors */
+ #define AVERROR_HTTP_BAD_REQUEST   FFERRTAG(0xF8,'4','0','0')
+ #define AVERROR_HTTP_UNAUTHORIZED  FFERRTAG(0xF8,'4','0','1')

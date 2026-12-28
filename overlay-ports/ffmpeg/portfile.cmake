@@ -157,6 +157,10 @@ vcpkg_from_github(
         # a flush or a close, or not at all: never into the next picture's
         # buffer.
         0165-mediacodec-release-not-across-flush.patch
+        # tls/http (own): an https server's certificate is checked, by default
+        # and by the system's own check (Linux: the distribution's list);
+        # AVERROR_CERTIFICATE_REFUSED/_STORE, never asked again.
+        0166-tls-system-certificate-check.patch
 )
 
 if(SOURCE_PATH MATCHES " ")

@@ -22,6 +22,11 @@ This module is intentionally isolated so it can be copied to a dedicated reposit
   - subtitles: SubRip, raw text, ASS/SSA, MOV text, WebVTT, PGS, DVB, DVD, XSUB, MicroDVD/MPL2/PJS/SAMI/STL/SubViewer/VPlayer/JACOsub/RealText
   - streaming/containers: MKV/Matroska/WebM, MOV/MP4, MPEG-TS/PS, AVI, ASF, FLV, MXF, WAV/AIFF/AU/CAF, OGG, FLAC, raw AC-3/E-AC-3/DTS, HLS (`m3u8`), DASH (`mpd`), RTSP/RTP/SDP
   - protocols: file/pipe/http/https/rtmp/rtmps/rtmpt/rtmpe/tcp/tls/udp/rtp/crypto
+- An https server's certificate is checked by default, by the system: Security.framework (Apple), the app's
+  TrustManager (Android, after `av_jni_set_java_vm`), CryptoAPI (Windows), the distribution's CA list (Linux; an app's
+  sandbox has to show it, or set `SSL_CERT_FILE`). `ca_file` replaces the system's list, `verifyhost` names a server
+  opened by its address. A refused server fails with `AVERROR_CERTIFICATE_REFUSED`, a system without a list with
+  `AVERROR_CERTIFICATE_STORE` (`libavformat/url.h`). Tests: `tests/tls`.
 
 Platform-specific hardware options live in `config/targets/*.args` and are appended
 automatically by `scripts/build-one.sh` based on triplet.
