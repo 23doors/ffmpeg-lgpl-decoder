@@ -76,6 +76,9 @@ subjectKeyIdentifier = hash'
 $LOCAL
 authorityInfoAccess = caIssuers;URI:http://127.0.0.1:$PORT/${k#*:}"
 done
+cert nointer-expired nointer-expired $((YEAR - 2))0101000000Z $((YEAR - 1))0101000000Z nointer-ca "$SERVER
+$LOCAL
+authorityInfoAccess = caIssuers;URI:http://127.0.0.1:$PORT/inter.der"
 openssl x509 -in nointer-ca.crt -outform DER -out inter.der
 
 printf '[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n[dn]\nCN = localhost\n[ext]\n%s\n' "$LOCAL" > self.cnf

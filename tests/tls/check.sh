@@ -39,7 +39,7 @@ HLSO="-o seg_max_retry=0 -o seg_skip=live -o m3u8_hold_counters=10 -o extension_
 # url KIND [HOST]: the server's address
 url() {
     i=0
-    for k in http good self expired wrongname named swap cnonly client nointer nointer-hang; do
+    for k in http good self expired wrongname named swap cnonly client nointer nointer-hang nointer-expired; do
         [ "$k" = "$1" ] && break
         i=$((i + 1))
     done
@@ -174,6 +174,11 @@ if [ -n "$TRUSTED" ]; then
     if [ "$SYSTEM" != Linux ] && [ "$SYSTEM" != Darwin ]; then
         run sys-nointer "$(url nointer)/a.aac"; plays sys-nointer $FILM "a server that does not send the intermediate plays"
         [ "$(grep -c "GET http /inter.der" "$OUT/sys-nointer.server.log")" -ge 1 ]; result sys-nointer-asked "which was fetched" $?
+        run sys-nointer-expired "$(url nointer-expired)/a.aac"; refused sys-nointer-expired open nointer-expired "but not with an expired certificate"
+        if [ "$SYSTEM" = android ]; then
+            ! grep -q "GET http /" "$OUT/sys-nointer-expired.server.log"
+            result sys-nointer-expired-asked "for which no intermediate is fetched" $?
+        fi
     fi
 else
     echo "SKIP sys-good and the others with an authority the system trusts"

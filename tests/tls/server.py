@@ -32,7 +32,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 CERTS, PORT = sys.argv[1], int(sys.argv[2])
-KINDS = ["good", "self", "expired", "wrongname", "named", "swap", "cnonly", "client", "nointer", "nointer-hang"]
+KINDS = ["good", "self", "expired", "wrongname", "named", "swap", "cnonly", "client", "nointer", "nointer-hang", "nointer-expired"]
 FRAME_SECONDS = 1024 / 48000
 SEGMENTS = 10
 FRAMES = 94  # 2 s
