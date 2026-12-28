@@ -161,6 +161,9 @@ vcpkg_from_github(
         # and by the system's own check (Linux: the distribution's list);
         # AVERROR_CERTIFICATE_REFUSED/_STORE, never asked again.
         0166-tls-system-certificate-check.patch
+        # http (own): verifyhost (and SNI) for one origin, on a demuxer's
+        # connections too. Probed by the verifyhost_origin option.
+        0167-http-verifyhost-one-server.patch
 )
 
 if(SOURCE_PATH MATCHES " ")

@@ -1,0 +1,160 @@
+avformat/http: verifyhost for one server only, nested connections included
+
+A server opened by its address with its name in verifyhost (a Plex server
+on the local network, https://192.168.1.2:32400 with its plex.direct name)
+was checked for that name on the first connection only: http passed the
+option down to tls once, so an HLS or DASH input's segments and keys, and
+a new connection after a seek or a reconnect, were checked for the address,
+which its certificate does not name. And every server a redirect led to was
+checked for the first one's name.
+
+http now has the option itself, passes it on to the connections a demuxer
+opens, and uses it only for the origin (scheme, host, port) it is meant
+for: the opened URL's, or verifyhost_origin, as headers_origin does for the
+custom headers.
+
+tls sends the name as SNI also when the server is opened by its address: a
+server with several certificates shows that name's only when asked for it.
+
+Our own patch. Checked by tests/tls (name-*).
+
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+index a4b1b7b..a2544ab 100644
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -995,7 +995,7 @@ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+ {
+     const char *opts[] = {
+         "headers", "headers_origin", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy",
+-        "ca_file", "tls_verify", NULL };
++        "ca_file", "tls_verify", "verifyhost", "verifyhost_origin", NULL };
+     const char **opt = opts;
+     uint8_t *buf = NULL;
+     int ret = 0;
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 141b679..291cd2e 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -98,6 +98,10 @@ typedef struct HTTPContext {
+     /* The connection's TLS options, exported to those a demuxer opens. */
+     char *ca_file;
+     int tls_verify;
++    /* The name to check the certificate of the server at verifyhost_origin
++     * (scheme://host:port) for, one opened by its address. */
++    char *verifyhost;
++    char *verifyhost_origin;
+     /* The origin (scheme://host:port) the custom headers are sent to. */
+     char *headers_origin;
+     int headers_origin_unknown_logged;
+@@ -192,6 +196,8 @@ static const AVOption http_options[] = {
+     { "headers_origin", "the only origin (scheme://host[:port]) the custom headers are sent to; default: the opened URL's", OFFSET(headers_origin), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "ca_file", "Certificate Authority database file for https", OFFSET(ca_file), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "tls_verify", "verify the https server's certificate", OFFSET(tls_verify), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, D | E },
++    { "verifyhost", "the name to verify the https server's certificate for, instead of the URL's host", OFFSET(verifyhost), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
++    { "verifyhost_origin", "the only origin (scheme://host[:port]) verifyhost is for; default: the opened URL's", OFFSET(verifyhost_origin), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "content_type", "set a specific content type for the POST messages", OFFSET(content_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "user_agent", "override User-Agent header", OFFSET(user_agent), AV_OPT_TYPE_STRING, { .str = DEFAULT_USER_AGENT }, 0, 0, D },
+     { "referer", "override referer header", OFFSET(referer), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
+@@ -256,18 +262,27 @@ static int url_origin(char *buf, int size, const char *url)
+     return 0;
+ }
+ 
+-/* The custom headers' origin, unless the caller named one: that of the URL
+- * the request was made for, before any redirect (s->uri; a new request on a
+- * kept-alive connection sets it to its own URL). */
+-static int set_default_headers_origin(HTTPContext *s)
++/* The origin of the custom headers or of verifyhost, unless the caller named
++ * one: that of the URL the request was made for, before any redirect (s->uri;
++ * a new request on a kept-alive connection sets it to its own URL). */
++static int set_default_origin(const HTTPContext *s, char **option)
+ {
+     char origin[1100];
+ 
+-    if (s->headers_origin || !s->uri ||
+-        url_origin(origin, sizeof(origin), s->uri) < 0)
++    if (*option || !s->uri || url_origin(origin, sizeof(origin), s->uri) < 0)
+         return 0;
+-    s->headers_origin = av_strdup(origin);
+-    return s->headers_origin ? 0 : AVERROR(ENOMEM);
++    *option = av_strdup(origin);
++    return *option ? 0 : AVERROR(ENOMEM);
++}
++
++static int url_has_origin(const char *url, const char *origin)
++{
++    char want[1100], have[1100];
++
++    return origin &&
++           url_origin(want, sizeof(want), origin) >= 0 &&
++           url_origin(have, sizeof(have), url) >= 0 &&
++           !strcmp(want, have);
+ }
+ 
+ /* Whether the custom headers go with a request for url: only to their
+@@ -276,13 +291,7 @@ static int set_default_headers_origin(HTTPContext *s)
+  * known origin they go nowhere. */
+ static int headers_go_to(const HTTPContext *s, const char *url)
+ {
+-    char want[1100], have[1100];
+-
+-    if (!s->headers_origin ||
+-        url_origin(want, sizeof(want), s->headers_origin) < 0 ||
+-        url_origin(have, sizeof(have), url) < 0)
+-        return 0;
+-    return !strcmp(want, have);
++    return url_has_origin(url, s->headers_origin);
+ }
+ 
+ static int http_connect(URLContext *h, const char *path, const char *local_path,
+@@ -312,7 +321,12 @@ static int set_tls_options(const HTTPContext *s, AVDictionary **options)
+         return ret;
+     if (s->tls_verify >= 0 && (ret = av_dict_set_int(options, "tls_verify", s->tls_verify, 0)) < 0)
+         return ret;
+-    return 0;
++    /* The name is one server's: another one, after a redirect or from a
++     * playlist, is checked for its own. */
++    ret = av_dict_set(options, "verifyhost",
++                      s->verifyhost && url_has_origin(s->location, s->verifyhost_origin) ?
++                      s->verifyhost : NULL, 0);
++    return FFMIN(ret, 0);
+ }
+ 
+ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
+@@ -952,7 +966,9 @@ static int http_open(URLContext *h, const char *uri, int flags,
+     /* Unless the caller named it, the custom headers' origin is that of the
+      * URL opened, not of where a redirect leads; set here so that it is
+      * exported to the connections a demuxer opens with these options. */
+-    if (s->headers && (ret = set_default_headers_origin(s)) < 0)
++    if (s->headers && (ret = set_default_origin(s, &s->headers_origin)) < 0)
++        return ret;
++    if (s->verifyhost && (ret = set_default_origin(s, &s->verifyhost_origin)) < 0)
+         return ret;
+ 
+     if (s->cookies && (ret = bind_cookies_to_host(s)) < 0)
+@@ -1885,7 +1901,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+ 
+     /* Headers that came after the open (a new request on a kept-alive
+      * connection may bring them) get their origin here. */
+-    if (s->headers && (err = set_default_headers_origin(s)) < 0)
++    if (s->headers && (err = set_default_origin(s, &s->headers_origin)) < 0)
+         return err;
+     if (s->headers && headers_go_to(s, s->location))
+         headers = s->headers;
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+index 9881bae..6659541 100644
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -923,9 +923,10 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+             ret = AVERROR_EXTERNAL;
+             goto fail;
+         }
+-        // SNI MUST NOT carry a literal IP address (RFC 6066 sec. 3); suppress it for
+-        // numeric transport hosts, matching the GnuTLS backend.
+-        if (!s->numerichost && !SSL_set_tlsext_host_name(c->ssl, s->host)) {
++        // SNI MUST NOT carry a literal IP address (RFC 6066 sec. 3). A server opened
++        // by its address with verifyhost=<name> gets the name: one with several
++        // certificates needs it to show that name's.
++        if (!is_numeric_host && !SSL_set_tlsext_host_name(c->ssl, s->host)) {
+             av_log(h, AV_LOG_ERROR, "Failed to set hostname for SNI: %s\n", openssl_get_error(c));
+             ret = AVERROR_EXTERNAL;
+             goto fail;
