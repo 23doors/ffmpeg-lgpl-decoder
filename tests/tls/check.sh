@@ -137,6 +137,12 @@ run name-to-good "$N/to/good/a.aac" -o ca_file="$CA" -o verifyhost=media.test; p
 run name-to-named "$(url wrongname)/to/named/a.aac" -o ca_file="$CA" -o verifyhost=other.test; refused name-to-named open named "the name is not used for another server"
 run name-seg "$N/hls.m3u8?seg=wrongname" $HLSO -o ca_file="$CA" -o verifyhost=media.test; refused name-seg open wrongname "nor for a playlist's"
 
+# the app's local server, which leads to such a server
+AT="-o verifyhost=media.test -o verifyhost_origin=$N"
+run name-at "$(url http)/at/named/a.aac" -o ca_file="$CA" $AT; plays name-at $FILM "a redirect to its address plays with its origin named"
+run name-at-hls "$(url http)/at/named/hls.m3u8?key" $HLSO -o ca_file="$CA" $AT -o http_persistent=0; plays name-at-hls $HLS "HLS too"
+run name-at-missing "$(url http)/at/named/a.aac" -o ca_file="$CA" -o verifyhost=media.test; refused name-at-missing open named "and is refused without the origin"
+
 echo "== the system's trust"
 # (on Linux a list without the authority: the machine may have none)
 [ "$SYSTEM" = Linux ] && export SSL_CERT_FILE="$CERTS/client.crt"

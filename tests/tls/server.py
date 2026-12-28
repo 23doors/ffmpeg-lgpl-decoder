@@ -12,6 +12,7 @@ usage: server.py CERTS PORT
 paths (K: a kind, the server its links lead to; default the one asked):
   /a.aac                    2 min of silence, ranges served
   /to/K/PATH                302 to PATH on K
+  /at/K/PATH                302 to PATH on K, by its address
   /hls.m3u8?seg=K&key=K&live  ten 2 s segments, AES-128 with key=, no
                             ENDLIST with live
   /master.m3u8?variant=K&audio=K&audioseg=K&sub=K  two variants, /hls.m3u8 on
@@ -84,10 +85,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(ENCRYPTED)
         elif url.path == "/key.bin":
             self.answer(bytes(range(16)))
-        elif url.path.startswith("/to/"):
-            _, _, kind, rest = self.path.split("/", 3)
+        elif url.path.startswith(("/to/", "/at/")):
+            _, how, kind, rest = self.path.split("/", 3)
+            host = "127.0.0.1" if how == "at" else "localhost"
             self.send_response(302)
-            self.send_header("Location", f"{base(kind)}/{rest}")
+            self.send_header("Location", f"{base(kind, host)}/{rest}")
             self.send_header("Content-Length", "0")
             self.end_headers()
         elif url.path == "/hls.m3u8":
