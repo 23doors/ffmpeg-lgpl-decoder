@@ -164,6 +164,8 @@ vcpkg_from_github(
         # http (own): verifyhost (and SNI) for one origin, on a demuxer's
         # connections too. Probed by the verifyhost_origin option.
         0167-http-verifyhost-one-server.patch
+        # tls (own): Android's check gets an intermediate the server left out.
+        0168-tls-android-missing-intermediate.patch
 )
 
 if(SOURCE_PATH MATCHES " ")

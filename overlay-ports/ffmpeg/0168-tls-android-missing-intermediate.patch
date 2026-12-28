@@ -1,0 +1,147 @@
+avformat/tls_openssl: fetch a missing intermediate certificate on Android
+
+Some servers do not send the intermediate certificate that signed theirs.
+Apple's and Windows' check fetch it from the address in the certificate, as
+browsers do; Android's does not and refuses the server.
+
+After the system refused the chain, and only then, get the certificate its
+last one names as its issuer's (authority information access, caIssuers)
+and have the system check the longer chain, name included. The fetched one
+is not trusted for being fetched: it only has to lead to an authority the
+system knows. Plain http addresses from the certificate only (https would
+need this check itself), no redirect, at most two, 64 KiB and 5 s in all,
+ended when the caller interrupts the open. Nothing is kept.
+
+Our own patch. Checked by tests/tls on an Android device (sys-nointer).
+
+diff --git a/libavformat/tls_system_trust.c b/libavformat/tls_system_trust.c
+index f5bbc24..5854be7 100644
+--- a/libavformat/tls_system_trust.c
++++ b/libavformat/tls_system_trust.c
+@@ -40,6 +40,7 @@
+ #include <openssl/x509v3.h>
+ 
+ #include "libavutil/avstring.h"
++#include "libavutil/dict.h"
+ #include "libavutil/error.h"
+ #include "libavutil/log.h"
+ #include "libavutil/mem.h"
+@@ -280,7 +281,7 @@ static jobjectArray java_chain(JNIEnv *env, TrustCheck *check)
+     return chain;
+ }
+ 
+-static int ask_system(TrustCheck *check)
++static int ask_android(TrustCheck *check)
+ {
+     JNIEnv *env = ff_jni_get_env(NULL);
+     jobject manager;
+@@ -328,6 +329,109 @@ end:
+     return ret;
+ }
+ 
++/* Android, unlike the other systems, does not fetch an intermediate the server
++ * forgot to send, though browsers play such a server. */
++#define FETCH_STEPS 2
++#define FETCH_TIMEOUT (5 * 1000000)
++#define FETCH_MAX_SIZE (64 * 1024)
++
++typedef struct Fetch {
++    TrustCheck *check;
++    int64_t deadline;
++} Fetch;
++
++static int fetch_interrupted(void *arg)
++{
++    Fetch *fetch = arg;
++    int abandoned;
++
++    ff_mutex_lock(&fetch->check->mutex);
++    abandoned = fetch->check->abandoned;
++    ff_mutex_unlock(&fetch->check->mutex);
++    return abandoned || av_gettime_relative() >= fetch->deadline;
++}
++
++/* Where cert says its issuer's certificate is: a plain http address, since an
++ * https one would need this check itself. NULL when it names none. */
++static char *issuer_address(X509 *cert)
++{
++    AUTHORITY_INFO_ACCESS *access = X509_get_ext_d2i(cert, NID_info_access, NULL, NULL);
++    char *address = NULL;
++
++    for (int i = 0; i < sk_ACCESS_DESCRIPTION_num(access) && !address; i++) {
++        const ACCESS_DESCRIPTION *entry = sk_ACCESS_DESCRIPTION_value(access, i);
++        const ASN1_IA5STRING *uri = entry->location->d.uniformResourceIdentifier;
++        int valid = OBJ_obj2nid(entry->method) == NID_ad_ca_issuers && entry->location->type == GEN_URI;
++
++        /* It goes into the request as it is: nothing that could end its line. */
++        for (int j = 0; valid && j < ASN1_STRING_length(uri); j++)
++            valid = ASN1_STRING_get0_data(uri)[j] > ' ' && ASN1_STRING_get0_data(uri)[j] < 0x7f;
++        if (valid && av_strncasecmp(ASN1_STRING_get0_data(uri), "http://", 7) == 0)
++            address = av_strndup(ASN1_STRING_get0_data(uri), ASN1_STRING_length(uri));
++    }
++    AUTHORITY_INFO_ACCESS_free(access);
++    return address;
++}
++
++/* Adds the issuer of the chain's last certificate, from the address in that
++ * certificate. It is not trusted for that: the system checks the longer chain
++ * again. Returns whether there is one more to check with. */
++static int fetch_issuer(Fetch *fetch)
++{
++    STACK_OF(X509) *chain = fetch->check->chain;
++    AVIOInterruptCB interrupt_callback = { fetch_interrupted, fetch };
++    AVDictionary *options = NULL;
++    X509 *last = sk_X509_value(chain, 0), *issuer = NULL;
++    URLContext *http = NULL;
++    uint8_t *der = NULL;
++    const uint8_t *parsed;
++    char *address = NULL;
++    int size = 0, ret;
++
++    for (int i = 0; i < sk_X509_num(chain) && X509_check_issued(last, last) != X509_V_OK; i++) {
++        X509 *next = X509_find_by_subject(chain, X509_get_issuer_name(last));
++        if (!next)
++            break;
++        last = next;
++    }
++    if (X509_check_issued(last, last) != X509_V_OK)
++        address = issuer_address(last);
++    der = address ? av_malloc(FETCH_MAX_SIZE) : NULL;
++    if (!der)
++        goto end;
++
++    av_dict_set_int(&options, "max_redirects", 0, 0);
++    ret = ffurl_open_whitelist(&http, address, AVIO_FLAG_READ, &interrupt_callback, &options, "http,tcp", NULL, NULL);
++    while (ret >= 0 && size < FETCH_MAX_SIZE) {
++        ret = ffurl_read(http, der + size, FETCH_MAX_SIZE - size);
++        size += FFMAX(ret, 0);
++    }
++    parsed = der;
++    if (ret == AVERROR_EOF)
++        issuer = d2i_X509(NULL, &parsed, size);
++    if (issuer && (X509_check_issued(issuer, last) != X509_V_OK || !sk_X509_push(chain, issuer))) {
++        X509_free(issuer);
++        issuer = NULL;
++    }
++
++end:
++    ffurl_closep(&http);
++    av_dict_free(&options);
++    av_free(der);
++    av_free(address);
++    return !!issuer;
++}
++
++static int ask_system(TrustCheck *check)
++{
++    Fetch fetch = { check, av_gettime_relative() + FETCH_TIMEOUT };
++    int ret = ask_android(check);
++
++    for (int i = 0; i < FETCH_STEPS && ret == AVERROR_CERTIFICATE_REFUSED && fetch_issuer(&fetch); i++)
++        ret = ask_android(check);
++    return ret;
++}
++
+ #elif defined(_WIN32)
+ 
+ static int ask_system(TrustCheck *check)
