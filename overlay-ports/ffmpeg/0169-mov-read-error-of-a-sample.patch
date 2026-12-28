@@ -1,0 +1,30 @@
+avformat/mov: report the read error of a sample that is tried again
+
+A sample whose bytes could not be read is tried again by the next read when
+the input is one a later read may get further on (should_retry()), and the
+failed read then said AVERROR_INVALIDDATA whatever had happened. So a server
+that answered a seek with 403, or a connection lost, looked like a broken
+file to the caller. Return the read's own error; a short read stays
+AVERROR_INVALIDDATA.
+
+Our own patch. Checked by tests/hls (mov-seek-refused).
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 90b8d9b..c5f0aea 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -11601,12 +11601,9 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
+             }
+             av_log(mov->fc, AV_LOG_ERROR, "stream %d, offset 0x%"PRIx64": partial file\n",
+                    sc->ffindex, sample->pos);
+-            if (should_retry(sc->pb, ret64)) {
++            if (should_retry(sc->pb, ret64))
+                 mov_current_sample_dec(sc);
+-            } else if (ret64 < 0) {
+-                return (int)ret64;
+-            }
+-            return AVERROR_INVALIDDATA;
++            return ret64 < 0 ? (int)ret64 : AVERROR_INVALIDDATA;
+         }
+ 
+         if (st->discard == AVDISCARD_NONKEY && !(sample->flags & AVINDEX_KEYFRAME)) {

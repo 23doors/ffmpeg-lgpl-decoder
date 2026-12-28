@@ -1,5 +1,5 @@
 #!/bin/sh
-# The fixture checks of patches 0098-0121 and 0163 (and the I54 trace) against a
+# The fixture checks of patches 0098-0121, 0163 and 0169 (and the I54 trace) against a
 # harness built by setup.sh. Each check prints PASS or FAIL; the exit status
 # is the number of failures. With the series only up to 0097
 # (setup.sh WORKDIR 0097) all fail but xo-ipv6 (without 0104 the headers go
@@ -30,7 +30,7 @@
 # usage: tests/hls/check.sh WORKDIR [CHECK...]
 #   checks: b19 b20 trunc chunk-trailer sidx id3 i51 i52 bad-map vod-init init-dedup init-cut
 #           headers-origin i54 cut-body vswitch deselect disp conn-host cookies
-#           status-line bad-range crlf http-reply xstart
+#           status-line bad-range crlf http-reply xstart mov-seek-refused
 #   (default: all)
 set -u
 W=$(cd "$1" && pwd); shift
@@ -169,6 +169,12 @@ check_sidx() { # 0111: a seekable fragmented MP4 (sidx) reads as stock mov reads
     want=$(field sidx-file s0); got=$(field sidx s0); wcrc=$(field sidx-file crc0); crc=$(field sidx crc0)
     [ "$req" = 3 ] && [ -n "$want" ] && [ "$got" = "$want" ] && [ -n "$wcrc" ] && [ "$crc" = "$wcrc" ]
     result sidx "3 requests ($req), all $want packets ($got), the file's data (crc $crc, $wcrc)" $?
+}
+check_mov_seek_refused() { # 0169: the read after a refused seek gives the server's answer
+    run mov-seek-refused "--film-refuse 1:403" /prog/film.mp4 -q -ev 1:seek:200
+    req=$(grep -c 'GET /prog/film.mp4' "$OUT/mov-seek-refused.server.log")
+    [ "$req" -ge 2 ] && grep -q 'end: .*403' "$OUT/mov-seek-refused.log"
+    result mov-seek-refused "the read ends with the 403 ($req requests)" $?
 }
 check_chunk_trailer() { # 0106: a chunked reply with a trailer field, on a kept-alive connection
     run trailer-ref "" /vod/index.m3u8 -q
@@ -953,6 +959,6 @@ check_vswitch() { # 0113-0116: a video playlist needed anew starts at its segmen
     result afresh-late-audio "late discards, a -> a2 during playback: a2 at the position ($(first afresh-late-audio 1)), its packets a's (crc $got, $want)" $ok
 }
 
-CHECKS=${*:-b19 b20 trunc chunk_trailer sidx id3 i51 i52 bad_map vod_init init_dedup init_cut headers_origin i54 cut_body vswitch deselect disp conn_host cookies status_line bad_range crlf http_reply xstart}
+CHECKS=${*:-b19 b20 trunc chunk_trailer sidx id3 i51 i52 bad_map vod_init init_dedup init_cut headers_origin i54 cut_body vswitch deselect disp conn_host cookies status_line bad_range crlf http_reply xstart mov_seek_refused}
 for c in $CHECKS; do "check_$(echo "$c" | tr - _)"; done
 exit $FAIL

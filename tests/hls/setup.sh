@@ -102,6 +102,11 @@ if [ ! -f "$M/sidx/sidx.mp4" ]; then
         -c:v libx264 -g 50 -keyint_min 50 -sc_threshold 0 -b:v 300k -an \
         -movflags +frag_keyframe+empty_moov+default_base_moof+global_sidx "$M/sidx/sidx.mp4"
 fi
+if [ ! -f "$M/film/film.mp4" ]; then
+    # the same as a plain MP4: a seek asks for the bytes of its samples
+    rm -rf "$M/film"; mkdir -p "$M/film"
+    ffmpeg -nostdin -v error -i "$M/sidx/sidx.mp4" -c copy -movflags +faststart "$M/film/film.mp4"
+fi
 if [ ! -f "$M/aes/s19.ts" ]; then
     # the TS segments AES-128 encrypted (CBC, PKCS7), as server.py's /aes/ lists them
     rm -rf "$M/aes"; mkdir -p "$M/aes"

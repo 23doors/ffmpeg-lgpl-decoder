@@ -23,6 +23,7 @@ usage: server.py PORT [options]
   --vod-init-fail N         /vodfmp4/init.mp4: the first N requests answer 503
   --bad-map A:B             live fMP4: playlist answers A..B (the open's is 1) list
                             their EXT-X-MAP with BYTERANGE="-1" (garbled)
+  --film-refuse N:CODE      /prog/film.mp4: every request after the first N answers CODE
   --second-port PORT2       also listen on PORT2: a second origin for /xo/
   --long-line LEN           /long/index.m3u8 names its first segment by an absolute
                             address of LEN chars; a cut one answers 400
@@ -63,6 +64,7 @@ Paths:
   /prog/sidx.mp4    a fragmented MP4 with a global sidx (setup.sh's media/sidx), served
                     with byte ranges (Accept-Ranges; a Range gets 206), one request per
                     connection: a seekable input
+  /prog/film.mp4    the same as a plain MP4 (setup.sh's media/film)
   /prog/akamai.ts   s0..s4 as a live stream from "Server: AkamaiGHost" with
                     its placeholder Content-Length 2147483647, no Accept-Ranges;
                     the connection closes after them (each request alike)
@@ -152,6 +154,8 @@ live_requests = 0
 STALL_RELOAD = tuple(int(x) for x in opt["--stall-reload"].split(":")) if "--stall-reload" in opt else None
 VOD_INIT_FAIL = int(opt.get("--vod-init-fail", "0"))
 vod_init_requests = 0
+FILM_REFUSE = tuple(int(x) for x in opt["--film-refuse"].split(":")) if "--film-refuse" in opt else None
+film_requests = 0
 BAD_MAP = tuple(int(x) for x in opt["--bad-map"].split(":")) if "--bad-map" in opt else None
 LONG_TAG = int(opt.get("--long-tag", "0"))
 CHUNKED = "--chunked" in sys.argv
@@ -707,8 +711,14 @@ class H(BaseHTTPRequestHandler):
         if p == "/range/file.ts":
             return self.send_range(b"".join(open(os.path.join(D, "ts", "s%d.ts" % n), "rb").read()
                                             for n in range(5)), "video/mp2t")
-        if p == "/prog/sidx.mp4":
-            body = open(os.path.join(D, "sidx", "sidx.mp4"), "rb").read()
+        if p in ("/prog/sidx.mp4", "/prog/film.mp4"):
+            name = p[len("/prog/"):-len(".mp4")]
+            if name == "film" and FILM_REFUSE:
+                global film_requests
+                film_requests += 1
+                if film_requests > FILM_REFUSE[0]:
+                    return self.send(FILM_REFUSE[1], b"", "text/plain")
+            body = open(os.path.join(D, name, name + ".mp4"), "rb").read()
             first, last = 0, len(body) - 1
             rng = self.headers.get("Range", "")
             if rng.startswith("bytes="):

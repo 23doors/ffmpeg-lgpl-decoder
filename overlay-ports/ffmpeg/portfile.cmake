@@ -166,6 +166,8 @@ vcpkg_from_github(
         0167-http-verifyhost-one-server.patch
         # tls (own): Android's check gets an intermediate the server left out.
         0168-tls-android-missing-intermediate.patch
+        # the server's answer to a seek in an MP4 reaches the caller
+        0169-mov-read-error-of-a-sample.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
