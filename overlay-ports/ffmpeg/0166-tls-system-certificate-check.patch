@@ -17,6 +17,11 @@ name in all of them. The system's check may ask the network and cannot be
 interrupted, so it runs on a thread of its own: the open ends at once when
 the caller interrupts it, and after 10 s in any case.
 
+A chain it accepted is not asked about again for five minutes (the same
+certificates for the same name and host, none of them expired since; in
+memory, refusals are not kept): an HLS open makes about ten connections, and
+the checks of them all cost 0.4 s on an Android TV box.
+
 A refusal is AVERROR_CERTIFICATE_REFUSED, logged with its reason. Asking
 again would be refused again, so http does not reconnect, hls and dash do
 not go on to the next segment or reload, and an hls open does not leave out
@@ -312,7 +317,7 @@ index 6c5f7bc..eb38bf4 100644
      {"cert",       "Certificate file",                    offsetof(pstruct, options_field . cert_file), AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
      {"key_file",   "Private key file",                    offsetof(pstruct, options_field . key_file),  AV_OPT_TYPE_STRING, .flags = TLS_OPTFL }, \
 diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
-index ef12df7..9881bae 100644
+index ef12df7..1852a03 100644
 --- a/libavformat/tls_openssl.c
 +++ b/libavformat/tls_openssl.c
 @@ -26,6 +26,7 @@
@@ -356,20 +361,21 @@ index ef12df7..9881bae 100644
  static int tls_close(URLContext *h)
  {
      TLSContext *c = h->priv_data;
-@@ -661,6 +681,12 @@ static av_cold int openssl_init_ca_key_cert(URLContext *h)
+@@ -661,6 +681,13 @@ static av_cold int openssl_init_ca_key_cert(URLContext *h)
      if (s->ca_file) {
          if (!SSL_CTX_load_verify_locations(c->ctx, s->ca_file, NULL))
              av_log(h, AV_LOG_ERROR, "SSL_CTX_load_verify_locations %s\n", openssl_get_error(c));
 +    } else if (s->verify > 0 && !s->listen && !s->is_dtls) {
 +        c->system_trust.log_ctx            = h;
 +        c->system_trust.interrupt_callback = &h->interrupt_callback;
++        c->system_trust.address            = s->underlying_host;
 +        ret = ff_tls_set_system_trust(c->ctx, &c->system_trust);
 +        if (ret < 0)
 +            goto fail;
      } else {
          if (!SSL_CTX_set_default_verify_paths(c->ctx)) {
              // Only log the failure but do not error out, as this is not fatal
-@@ -762,7 +788,7 @@ static int dtls_start(URLContext *h, const char *url, int flags, AVDictionary **
+@@ -762,7 +789,7 @@ static int dtls_start(URLContext *h, const char *url, int flags, AVDictionary **
      if (ret < 0) goto fail;
  
      /* Note, this doesn't check that the peer certificate actually matches the requested hostname. */
@@ -378,7 +384,7 @@ index ef12df7..9881bae 100644
          SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
  
      if (s->use_srtp) {
-@@ -855,7 +881,7 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+@@ -855,7 +882,7 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
      ret = openssl_init_ca_key_cert(h);
      if (ret < 0) goto fail;
  
@@ -387,7 +393,7 @@ index ef12df7..9881bae 100644
          SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
      c->ssl = SSL_new(c->ctx);
      if (!c->ssl) {
-@@ -876,8 +902,10 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+@@ -876,8 +903,10 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
          int is_numeric_host = !getaddrinfo(s->host, NULL, &hints, &ai);
          int ok;
  
@@ -400,7 +406,7 @@ index ef12df7..9881bae 100644
          if (is_numeric_host) {
              void *addr = ai->ai_family == AF_INET6 ?
                  (void *)&((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr :
-@@ -904,12 +932,18 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+@@ -904,12 +933,18 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
          }
      }
      ret = s->listen ? SSL_accept(c->ssl) : SSL_connect(c->ssl);
@@ -427,10 +433,10 @@ index ef12df7..9881bae 100644
  
 diff --git a/libavformat/tls_system_trust.c b/libavformat/tls_system_trust.c
 new file mode 100644
-index 0000000..f5bbc24
+index 0000000..edaf7c8
 --- /dev/null
 +++ b/libavformat/tls_system_trust.c
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,715 @@
 +/*
 + * The operating system's check of a TLS server's certificate, for OpenSSL
 + *
@@ -470,6 +476,8 @@ index 0000000..f5bbc24
 +#endif
 +
 +#include <openssl/err.h>
++#include <openssl/evp.h>
++#include <openssl/sha.h>
 +#include <openssl/x509v3.h>
 +
 +#include "libavutil/avstring.h"
@@ -917,6 +925,84 @@ index 0000000..f5bbc24
 +    return ret;
 +}
 +
++/* What the system accepted a short time ago: a playlist's many connections
++ * bring the same chain, and Android takes tens of milliseconds for each check.
++ * An entry is the hash of the whole chain sent, the name checked and the host
++ * connected to. Refusals are not kept. */
++#define ACCEPTED_NB 16
++#define ACCEPTED_FOR (5 * 60 * INT64_C(1000000))
++
++typedef struct Accepted {
++    unsigned char key[SHA256_DIGEST_LENGTH];
++    int64_t at; /* 0: unused */
++} Accepted;
++
++static AVMutex accepted_mutex = AV_MUTEX_INITIALIZER;
++static Accepted accepted[ACCEPTED_NB];
++
++/* Not the wall clock, which can be set back. */
++static int64_t monotonic_time(void)
++{
++#ifdef _WIN32
++    return GetTickCount64() * INT64_C(1000);
++#else
++    return av_gettime_relative();
++#endif
++}
++
++static int accepted_key(STACK_OF(X509) *chain, const char *name, const char *address,
++                        unsigned char key[SHA256_DIGEST_LENGTH])
++{
++    EVP_MD_CTX *hash = EVP_MD_CTX_new();
++    int ok = hash && EVP_DigestInit_ex(hash, EVP_sha256(), NULL) &&
++             EVP_DigestUpdate(hash, name, strlen(name) + 1) &&
++             EVP_DigestUpdate(hash, address, strlen(address) + 1);
++
++    for (int i = 0; ok && i < sk_X509_num(chain); i++) {
++        unsigned char digest[SHA256_DIGEST_LENGTH];
++
++        ok = X509_digest(sk_X509_value(chain, i), EVP_sha256(), digest, NULL) &&
++             EVP_DigestUpdate(hash, digest, sizeof(digest));
++    }
++    ok = ok && EVP_DigestFinal_ex(hash, key, NULL);
++    EVP_MD_CTX_free(hash);
++    return ok;
++}
++
++static int was_accepted(STACK_OF(X509) *chain, const unsigned char *key)
++{
++    int64_t now = monotonic_time();
++    int found = 0;
++
++    for (int i = 0; i < sk_X509_num(chain); i++)
++        if (X509_cmp_current_time(X509_get0_notAfter(sk_X509_value(chain, i))) <= 0)
++            return 0;
++    ff_mutex_lock(&accepted_mutex);
++    for (int i = 0; i < ACCEPTED_NB && !found; i++)
++        found = accepted[i].at && now - accepted[i].at < ACCEPTED_FOR &&
++                !memcmp(accepted[i].key, key, sizeof(accepted[i].key));
++    ff_mutex_unlock(&accepted_mutex);
++    return found;
++}
++
++static void remember_accepted(const unsigned char *key, int64_t asked_at)
++{
++    Accepted *entry = accepted;
++
++    ff_mutex_lock(&accepted_mutex);
++    for (int i = 0; i < ACCEPTED_NB; i++) {
++        if (accepted[i].at && !memcmp(accepted[i].key, key, sizeof(accepted[i].key))) {
++            entry = &accepted[i];
++            break;
++        }
++        if (accepted[i].at < entry->at)
++            entry = &accepted[i];
++    }
++    memcpy(entry->key, key, sizeof(entry->key));
++    entry->at = asked_at;
++    ff_mutex_unlock(&accepted_mutex);
++}
++
 +/* The name or address the caller asked for: OpenSSL checks it only in the
 + * verification this replaces, and Android's and Windows' check leaves it to
 + * the caller. */
@@ -945,9 +1031,11 @@ index 0000000..f5bbc24
 +    X509 *cert = X509_STORE_CTX_get0_cert(store_ctx);
 +    STACK_OF(X509) *sent = X509_STORE_CTX_get0_untrusted(store_ctx);
 +    TrustCheck *check;
++    unsigned char key[SHA256_DIGEST_LENGTH];
 +    char reason[256] = "";
 +    char *host = NULL;
-+    int ret;
++    int64_t asked_at;
++    int ret, has_key;
 +
 +    if (!check_name(store_ctx, cert, &host)) {
 +        snprintf(reason, sizeof(reason), "issued to another name");
@@ -955,9 +1043,18 @@ index 0000000..f5bbc24
 +        goto end;
 +    }
 +
++    if (!host) {
++        ret = AVERROR(ENOMEM);
++        goto end;
++    }
++    has_key = accepted_key(sent, host, trust->address, key);
++    if (has_key && was_accepted(sent, key)) {
++        ret = 0;
++        goto end;
++    }
++
 +    check = av_mallocz(sizeof(*check));
-+    if (!check || !host) {
-+        av_free(check);
++    if (!check) {
 +        ret = AVERROR(ENOMEM);
 +        goto end;
 +    }
@@ -970,12 +1067,15 @@ index 0000000..f5bbc24
 +        ret = AVERROR(ENOMEM);
 +        goto end;
 +    }
++    asked_at = monotonic_time();
 +    ret = start_check(check);
 +    if (ret < 0) {
 +        free_check(check);
 +        goto end;
 +    }
 +    ret = wait_for_check(check, trust->interrupt_callback, reason, sizeof(reason));
++    if (!ret && has_key)
++        remember_accepted(key, asked_at);
 +
 +end:
 +    if (ret < 0 && ret != AVERROR_EXIT)
@@ -1054,10 +1154,10 @@ index 0000000..f5bbc24
 +#endif
 diff --git a/libavformat/tls_system_trust.h b/libavformat/tls_system_trust.h
 new file mode 100644
-index 0000000..3d4f1d2
+index 0000000..bcc85c1
 --- /dev/null
 +++ b/libavformat/tls_system_trust.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,50 @@
 +/*
 + * The operating system's check of a TLS server's certificate, for OpenSSL
 + *
@@ -1088,6 +1188,7 @@ index 0000000..3d4f1d2
 +typedef struct TLSSystemTrust {
 +    void *log_ctx;
 +    const AVIOInterruptCB *interrupt_callback;
++    const char *address; /* the host connected to, which the name may differ from */
 +    /* Why the check did not accept the server: AVERROR_CERTIFICATE_REFUSED,
 +     * AVERROR_CERTIFICATE_STORE, AVERROR_EXIT when it was interrupted,
 +     * AVERROR(ETIMEDOUT); 0 while it has not refused one. */

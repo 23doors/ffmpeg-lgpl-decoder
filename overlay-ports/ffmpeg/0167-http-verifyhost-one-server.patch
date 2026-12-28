@@ -141,10 +141,10 @@ index 141b679..291cd2e 100644
      if (s->headers && headers_go_to(s, s->location))
          headers = s->headers;
 diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
-index 9881bae..6659541 100644
+index 1852a03..42a87a3 100644
 --- a/libavformat/tls_openssl.c
 +++ b/libavformat/tls_openssl.c
-@@ -923,9 +923,10 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+@@ -924,9 +924,10 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
              ret = AVERROR_EXTERNAL;
              goto fail;
          }

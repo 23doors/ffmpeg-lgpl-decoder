@@ -185,6 +185,30 @@ else
     # answers; macOS does not from this one (slowtrust.c, which its own
     # timeout would not pass on)
     [ "$SYSTEM" = Darwin ] && CAP= && export DYLD_INSERT_LIBRARIES="$W/slowtrust.dylib"
+    if [ "$SYSTEM" = Darwin ]; then
+        export TRUST_LOG="$OUT/trust-asked"
+        # counted NAME TIMES TEXT: how often the system was asked in the last run
+        counted() {
+            times=$(grep -c . "$TRUST_LOG"); rm -f "$TRUST_LOG"
+            [ "$times" = "$2" ] && [ "$(asked "$1" "$4")" -ge 2 ]
+            result "$1" "$3 (asked $times times)" $?
+        }
+        rm -f "$TRUST_LOG"
+        run sys-once "$(url good)/hls.m3u8" $HLSO -o http_persistent=0; plays sys-once $HLS "HLS on many connections plays"
+        counted sys-once 1 "with the system asked once" good
+        run sys-again "$(url good)/a.aac" -twice 3000; counted sys-again 1 "nor again by the next open" good
+        run sys-changed "$(url swap)/a.aac" -avio -o short_seek_size=1; counted sys-changed 2 "but about another certificate" swap
+        run sys-other "$(url good 127.0.0.1)/to/good/a.aac"; counted sys-other 2 "and about another name" good
+        export TRUST_REAL=1
+        run sys-refused "$(url good)/a.aac" -twice 0; counted sys-refused 2 "and after a refusal" good
+        unset TRUST_REAL
+        # good's certificate again, ending between the two opens
+        (cd "$CERTS" && openssl ca -batch -notext -config ca.cnf -cert ca.pem -keyfile ca.key -startdate 20200101000000Z \
+            -enddate "$(python3 -c 'import time; print(time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + 3)))')" \
+            -extfile good.ext -in good.csr -out good.crt && cat good.crt good.key > good.pem) > "$OUT/certs-soon.log" 2>&1
+        run sys-ended "$(url good)/a.aac" -twice 3000 -avio -o short_seek_size=1; counted sys-ended 3 "and once it has expired" good
+        unset TRUST_LOG
+    fi
     run sys-cancel "$(url nointer-hang)/a.aac" -interrupt 700
     case $(field sys-cancel open) in exit) [ "$(field sys-cancel ms)" -lt 1700 ];; *) false;; esac
     result sys-cancel "an open is cancelled while the system's check waits for the network" $?

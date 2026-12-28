@@ -15,10 +15,10 @@ ended when the caller interrupts the open. Nothing is kept.
 Our own patch. Checked by tests/tls on an Android device (sys-nointer).
 
 diff --git a/libavformat/tls_system_trust.c b/libavformat/tls_system_trust.c
-index f5bbc24..5854be7 100644
+index edaf7c8..0c687dc 100644
 --- a/libavformat/tls_system_trust.c
 +++ b/libavformat/tls_system_trust.c
-@@ -40,6 +40,7 @@
+@@ -42,6 +42,7 @@
  #include <openssl/x509v3.h>
  
  #include "libavutil/avstring.h"
@@ -26,7 +26,7 @@ index f5bbc24..5854be7 100644
  #include "libavutil/error.h"
  #include "libavutil/log.h"
  #include "libavutil/mem.h"
-@@ -280,7 +281,7 @@ static jobjectArray java_chain(JNIEnv *env, TrustCheck *check)
+@@ -282,7 +283,7 @@ static jobjectArray java_chain(JNIEnv *env, TrustCheck *check)
      return chain;
  }
  
@@ -35,7 +35,7 @@ index f5bbc24..5854be7 100644
  {
      JNIEnv *env = ff_jni_get_env(NULL);
      jobject manager;
-@@ -328,6 +329,109 @@ end:
+@@ -330,6 +331,109 @@ end:
      return ret;
  }
  

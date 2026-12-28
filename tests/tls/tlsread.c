@@ -4,9 +4,11 @@
  * certificate, store (no list of authorities), exit (interrupted) or
  * FFmpeg's text of the error.
  *
- * usage: tlsread URL [-o key=value]... [-avio] [-interrupt MS] [-packets N] [-v]
+ * usage: tlsread URL [-o key=value]... [-avio] [-interrupt MS] [-twice MS]
+ *                [-packets N] [-v]
  *   -avio       no demuxer: read 1000 bytes, seek on 1000000 and read again
  *   -interrupt  the caller cancels this long after the start
+ *   -twice      open and close the URL once before, this many ms earlier
  *   -packets    stop after so many (default: read to the end)
  */
 #include <stdio.h>
@@ -48,7 +50,7 @@ int main(int argc, char **argv)
 {
     AVDictionary *options = NULL;
     const char *url = NULL;
-    int avio = 0, packets = 0, max_packets = 0, ret, read = 0;
+    int avio = 0, twice = -1, packets = 0, max_packets = 0, ret, read = 0;
     AVIOInterruptCB callback = { interrupted, NULL };
     int64_t opened;
 
@@ -62,10 +64,22 @@ int main(int argc, char **argv)
             av_log_set_level(AV_LOG_DEBUG);
         else if (!strcmp(argv[i], "-interrupt") && i + 1 < argc)
             interrupt_after = atoi(argv[++i]) * 1000LL;
+        else if (!strcmp(argv[i], "-twice") && i + 1 < argc)
+            twice = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-packets") && i + 1 < argc)
             max_packets = atoi(argv[++i]);
         else
             url = argv[i];
+    }
+    if (twice >= 0) {
+        AVDictionary *copy = NULL;
+        AVIOContext *io = NULL;
+
+        av_dict_copy(&copy, options, 0);
+        avio_open2(&io, url, AVIO_FLAG_READ, NULL, &copy);
+        avio_closep(&io);
+        av_dict_free(&copy);
+        av_usleep(twice * 1000);
     }
     start = av_gettime_relative();
 
