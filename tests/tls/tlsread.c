@@ -5,15 +5,26 @@
  * FFmpeg's text of the error.
  *
  * usage: tlsread URL [-o key=value]... [-avio] [-interrupt MS] [-twice MS]
- *                [-packets N] [-v]
+ *                [-packets N] [-fail-alloc] [-v]
  *   -avio       no demuxer: read 1000 bytes, seek on 1000000 and read again
  *   -interrupt  the caller cancels this long after the start
  *   -twice      open and close the URL once before, this many ms earlier
  *   -packets    stop after so many (default: read to the end)
+ *   -fail-alloc (not on Windows) open the URL again and again, failing
+ *               OpenSSL's first allocation, then the second and so on through
+ *               a whole open, each in a process of its own as some crash;
+ *               prints failed=N accepted=N instead, the allocations failed
+ *               and the opens that worked
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#include <openssl/crypto.h>
 
 #include "libavformat/avformat.h"
 #include "libavutil/time.h"
@@ -46,11 +57,72 @@ static const char *result(int ret)
     return av_make_error_string(text[n], sizeof(text[n]), ret);
 }
 
+static int fail_at, allocations; /* fail_at 0: none fails */
+
+static int allocation_fails(void)
+{
+    return fail_at && ++allocations == fail_at;
+}
+
+static void *failing_malloc(size_t size, const char *file, int line)
+{
+    return allocation_fails() ? NULL : malloc(size);
+}
+
+static void *failing_realloc(void *old, size_t size, const char *file, int line)
+{
+    return allocation_fails() ? NULL : realloc(old, size);
+}
+
+static void failing_free(void *old, const char *file, int line)
+{
+    free(old);
+}
+
+static int opens(const char *url, const AVDictionary *options)
+{
+    AVDictionary *copy = NULL;
+    AVIOContext *io = NULL;
+    int ret;
+
+    av_dict_copy(&copy, options, 0);
+    ret = avio_open2(&io, url, AVIO_FLAG_READ, NULL, &copy);
+    avio_closep(&io);
+    av_dict_free(&copy);
+    return ret >= 0;
+}
+
+static void fail_allocations(const char *url, const AVDictionary *options)
+{
+#ifndef _WIN32
+    int accepted = 0, n = 1;
+
+    av_log_set_level(AV_LOG_QUIET);
+    opens(url, options); /* what OpenSSL sets up once */
+    for (;; n++) {
+        int status = 0;
+        pid_t child = fork();
+
+        if (!child) {
+            int ok;
+
+            fail_at = n;
+            ok = opens(url, options);
+            _exit(allocations < n ? 2 : ok);
+        }
+        if (child < 0 || waitpid(child, &status, 0) < 0 || (WIFEXITED(status) && WEXITSTATUS(status) == 2))
+            break;
+        accepted += WIFEXITED(status) && WEXITSTATUS(status) == 1;
+    }
+    printf("failed=%d accepted=%d\n", n - 1, accepted);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     AVDictionary *options = NULL;
     const char *url = NULL;
-    int avio = 0, twice = -1, packets = 0, max_packets = 0, ret, read = 0;
+    int avio = 0, twice = -1, failing = 0, packets = 0, max_packets = 0, ret, read = 0;
     AVIOInterruptCB callback = { interrupted, NULL };
     int64_t opened;
 
@@ -60,6 +132,8 @@ int main(int argc, char **argv)
             av_dict_parse_string(&options, argv[++i], "=", "", 0);
         else if (!strcmp(argv[i], "-avio"))
             avio = 1;
+        else if (!strcmp(argv[i], "-fail-alloc"))
+            failing = CRYPTO_set_mem_functions(failing_malloc, failing_realloc, failing_free);
         else if (!strcmp(argv[i], "-v"))
             av_log_set_level(AV_LOG_DEBUG);
         else if (!strcmp(argv[i], "-interrupt") && i + 1 < argc)
@@ -71,14 +145,13 @@ int main(int argc, char **argv)
         else
             url = argv[i];
     }
+    if (failing) {
+        fail_allocations(url, options);
+        av_dict_free(&options);
+        return 0;
+    }
     if (twice >= 0) {
-        AVDictionary *copy = NULL;
-        AVIOContext *io = NULL;
-
-        av_dict_copy(&copy, options, 0);
-        avio_open2(&io, url, AVIO_FLAG_READ, NULL, &copy);
-        avio_closep(&io);
-        av_dict_free(&copy);
+        opens(url, options);
         av_usleep(twice * 1000);
     }
     start = av_gettime_relative();

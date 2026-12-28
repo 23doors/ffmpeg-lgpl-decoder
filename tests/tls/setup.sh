@@ -45,7 +45,8 @@ mkdir build
      --enable-protocol=http,https,tls,tcp,udp,file,crypto > configure.log
  make -j"${JOBS:-4}" libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a > make.log)
 
-"${CC:-cc}" -O1 -g -Ibuild -Isrc -o tlsread "$HERE/tlsread.c" \
+# shellcheck disable=SC2046
+"${CC:-cc}" -O1 -g -Ibuild -Isrc $(pkg-config --cflags openssl) -o tlsread "$HERE/tlsread.c" \
     build/libavformat/libavformat.a build/libavcodec/libavcodec.a build/libavutil/libavutil.a \
     $(sed -n 's/^EXTRALIBS-av\(format\|codec\|util\)=//p' build/ffbuild/config.mak)
 if [ "$(uname)" = Darwin ]; then

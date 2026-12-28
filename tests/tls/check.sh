@@ -115,6 +115,10 @@ for live in "" "&live"; do
     run "hls-swap${live#&}" "$(url good)/hls.m3u8?seg=swap$live" $HLSO -o ca_file="$CA" -o http_persistent=0 -o http_multiple=0
     [ "$(field "hls-swap${live#&}" read)" = certificate ] && [ "$(asked "hls-swap${live#&}" swap)" = 2 ]
     result "hls-swap${live#&}" "HLS${live:+ (live)} whose segments' certificate changed ends with it" $?
+    # the next segment's early open is refused: not asked again when it is due
+    run "hls-early${live#&}" "$(url good)/hls.m3u8?seg=swap$live" $HLSO -o ca_file="$CA" -o http_persistent=0 -o http_multiple=1
+    [ "$(field "hls-early${live#&}" read)" = certificate ] && [ "$(asked "hls-early${live#&}" swap)" = 2 ]
+    result "hls-early${live#&}" "so does one that opens segments early" $?
 done
 run hls-audio "$(url good)/master.m3u8?audio=self" $HLSO -o ca_file="$CA"; refused hls-audio open self "an audio rendition on a self-signed server is refused"
 run hls-audio-seg "$(url good)/master.m3u8?audioseg=self" $HLSO -o ca_file="$CA"; refused hls-audio-seg open self "one whose segments are there"
@@ -179,6 +183,10 @@ if [ "$SYSTEM" = Linux ]; then
     rm -f "$OUT/list"; mkfifo "$OUT/list"; cat "$CA" > "$OUT/list" &
     export SSL_CERT_FILE="$OUT/list"
     run sys-once "$(url good)/hls.m3u8" $HLSO -o http_persistent=0; [ "$(asked sys-once good)" -gt 5 ] && plays sys-once $HLS "the list is read once for all connections"
+    export SSL_CERT_FILE="$CA"
+    run sys-memory "$(url wrongname)/a.aac" -fail-alloc
+    [ "$(field sys-memory failed)" -gt 500 ] && [ "$(field sys-memory accepted)" = 0 ]
+    result sys-memory "no allocation that fails in OpenSSL lets another name through" $?
     unset SSL_CERT_FILE
 else
     # the system fetches the missing intermediate from a server that never

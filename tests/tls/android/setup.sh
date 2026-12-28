@@ -34,7 +34,7 @@ export PKG_CONFIG_LIBDIR="$PACK/lib/pkgconfig"
 make -j"${JOBS:-4}" libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a > make.log 2>&1
 cd "$A"
 # shellcheck disable=SC2046
-"$BIN/aarch64-linux-android26-clang" -shared -fPIC -O1 -g -Ibuild -I../src -o libtlsread.so \
+"$BIN/aarch64-linux-android26-clang" -shared -fPIC -O1 -g -Ibuild -I../src -I"$PACK/include" -o libtlsread.so \
     -Dmain=tlsread_main "$HERE/../tlsread.c" "$HERE/jni.c" \
     build/libavformat/libavformat.a build/libavcodec/libavcodec.a build/libavutil/libavutil.a \
     -L"$PACK/lib" $(sed -n 's/^EXTRALIBS-av\(format\|codec\|util\)=//p' build/ffbuild/config.mak) \

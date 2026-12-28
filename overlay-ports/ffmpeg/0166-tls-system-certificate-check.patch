@@ -13,7 +13,8 @@ Security.framework on Apple, the app's TrustManager on Android (its network
 security configuration included), CryptoAPI on Windows. Elsewhere OpenSSL
 does with the distribution's list, read once per process; a system without
 one gets an error of its own, AVERROR_CERTIFICATE_STORE. OpenSSL checks the
-name in all of them. The system's check may ask the network and cannot be
+name in all of them, and a verification that lost it (OpenSSL ignores a
+failed allocation there) is refused. The system's check may ask the network and cannot be
 interrupted, so it runs on a thread of its own: the open ends at once when
 the caller interrupts it, and after 10 s in any case.
 
@@ -25,7 +26,8 @@ the checks of them all cost 0.4 s on an Android TV box.
 A refusal is AVERROR_CERTIFICATE_REFUSED, logged with its reason. Asking
 again would be refused again, so http does not reconnect, hls and dash do
 not go on to the next segment or reload, and an hls open does not leave out
-an audio or video rendition for it (a subtitle one only loses its track).
+an audio or video rendition for it (a subtitle one only loses its track). An HLS segment
+refused at its early open is not asked for once more when it is due.
 
 http takes ca_file and tls_verify and passes them on to the connections a
 demuxer opens (playlists, segments, keys), which got none of tls's options
@@ -126,7 +128,7 @@ index 68b1104..31bc6b6 100644
  }
  
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index c85cbde..292c76c 100644
+index c85cbde..c31aa6a 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
 @@ -2085,16 +2085,17 @@ static int playlist_needed(struct playlist *pls)
@@ -170,7 +172,18 @@ index c85cbde..292c76c 100644
             (c->seg_skip == SEG_SKIP_LIVE && v->finished) ||
             (c->seg_skip == SEG_SKIP_LIVE &&
              av_gettime_relative() - v->segment_error_time >= live_reload_timeout(v, c));
-@@ -2533,7 +2534,7 @@ static void subtitle_segment_failed(HLSContext *c, struct playlist *v,
+@@ -2340,6 +2341,10 @@ restart:
+             v->cur_seg_offset = 0;
+             v->input_next_requested = 0;
+             ret = 0;
++        } else if (v->input_next_seq_no == v->cur_seq_no && ff_is_certificate_error(v->input_next_error)) {
++            /* The server was refused at the early open, and would be again. */
++            ff_format_io_close(v->parent, &v->input);
++            ret = v->input_next_error;
+         } else {
+             /* A segment whose early open failed after http's retries is asked
+              * for once more, without them: a short failure is over by now,
+@@ -2533,7 +2538,7 @@ static void subtitle_segment_failed(HLSContext *c, struct playlist *v,
  {
      if (!v->segment_error_time)
          v->segment_error_time = start;
@@ -179,7 +192,7 @@ index c85cbde..292c76c 100644
          (!v->finished &&
           av_gettime_relative() - v->segment_error_time >= live_reload_timeout(v, c)))
          v->read_error = ret;
-@@ -3453,7 +3454,9 @@ static int hls_read_header(AVFormatContext *s)
+@@ -3453,7 +3458,9 @@ static int hls_read_header(AVFormatContext *s)
              if ((ret = parse_playlist(c, pls->url, pls, NULL)) < 0) {
                  av_log(s, AV_LOG_WARNING, "parse_playlist error %s [%s]\n", av_err2str(ret), pls->url);
                  pls->broken = 1;
@@ -433,10 +446,10 @@ index ef12df7..1852a03 100644
  
 diff --git a/libavformat/tls_system_trust.c b/libavformat/tls_system_trust.c
 new file mode 100644
-index 0000000..edaf7c8
+index 0000000..5b3f135
 --- /dev/null
 +++ b/libavformat/tls_system_trust.c
-@@ -0,0 +1,715 @@
+@@ -0,0 +1,732 @@
 +/*
 + * The operating system's check of a TLS server's certificate, for OpenSSL
 + *
@@ -1132,9 +1145,26 @@ index 0000000..edaf7c8
 +    return store;
 +}
 +
++/* OpenSSL copies the name to check into the verification without looking
++ * whether that worked, and checks no name when it did not. */
++static int verify_with_name(X509_STORE_CTX *store_ctx, void *arg)
++{
++    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(store_ctx);
++    char *address = X509_VERIFY_PARAM_get1_ip_asc(param);
++    int named = address || X509_VERIFY_PARAM_get0_host(param, 0);
++
++    OPENSSL_free(address);
++    if (named)
++        return X509_verify_cert(store_ctx);
++    X509_STORE_CTX_set_error(store_ctx, X509_V_ERR_OUT_OF_MEM);
++    return 0;
++}
++
 +int ff_tls_set_system_trust(SSL_CTX *ctx, TLSSystemTrust *trust)
 +{
 +    int ret = 0;
++
++    SSL_CTX_set_cert_verify_callback(ctx, verify_with_name, NULL);
 +
 +    ff_mutex_lock(&system_store_mutex);
 +    if (!system_store)
