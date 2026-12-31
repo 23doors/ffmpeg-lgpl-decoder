@@ -168,6 +168,12 @@ vcpkg_from_github(
         0168-tls-android-missing-intermediate.patch
         # the server's answer to a seek in an MP4 reaches the caller
         0169-mov-read-error-of-a-sample.patch
+        # http: a reply without a length ends with its last chunk or, without
+        # chunks, with the connection (0142 made that an EIO: no such HLS
+        # playlist could be opened); own: with reconnect_streamed the closed
+        # one still reconnects (radio).
+        0170-http-6865eb18f8-treat-unknown-length-clean-EOF-as-EOF.patch
+        0171-http-reconnect-streamed-reads-a-closed-stream-on.patch
 )
 
 if(SOURCE_PATH MATCHES " ")

@@ -1,0 +1,39 @@
+http: reconnect_streamed reads a stream the server closed on
+
+0170 (upstream 6865eb18f8) takes the close of a reply without a length for
+its end, whatever the reconnect options. For a caller that set
+reconnect_streamed that lost the reconnect of a live stream: a radio station
+sends neither a length nor chunks, and one whose server drops the connection
+(a restart, a proxy's limit) ended, where http asked for it again before.
+
+With reconnect_streamed such a close is premature again, as it was. A chunked
+reply's last chunk is its end either way, and without the option (HLS
+playlists, segments, keys) the close is the end.
+
+A playlist (an mpegurl content type) ends there with the option too: one at
+an address without .m3u8, as IPTV portals serve, is known as HLS only once it
+is read, so the caller opens it with the options of a stream; it was asked
+for again and again and never opened.
+
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 2f88237..127707f 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -2306,10 +2306,15 @@ retry:
+         uint64_t target = h->is_streamed ? 0 : s->off;
+         uint64_t file_end = requested_end(s);
+         /* Unknown length: a clean close is EOF. A transport error still
+-         * means bytes are missing, so reconnect can recover them. */
++         * means bytes are missing, so reconnect can recover them. With
++         * reconnect_streamed so does the close of a reply that is not
++         * chunked: a live stream (radio) the server dropped looks the same.
++         * A playlist is no such stream, it ends there. */
++        bool may_be_live = s->reconnect_streamed && s->chunksize == UINT64_MAX &&
++                           !(s->mime_type && av_stristr(s->mime_type, "mpegurl"));
+         bool is_premature = file_end > 0 && s->off < file_end &&
+                             (file_end != UINT64_MAX ||
+-                             read_ret != AVERROR_EOF);
++                             read_ret != AVERROR_EOF || may_be_live);
+ 
+         if (read_ret == AVERROR_EXIT)
+             break;

@@ -40,6 +40,14 @@ usage: server.py PORT [options]
                             every /range/ reply for any SEQ:
                             the whole Content-Length, half the body, then the
                             connection closes (a proxy that lost its upstream)
+  --framing HOW:SUFFIX[,SUFFIX]  the 200 replies to paths ending in SUFFIX without a
+                            Content-Length, a new connection for each. HOW: chunked
+                            (up to the last chunk), chunkcut (half the body in whole
+                            chunks, no last chunk), chunkhalf (cut inside a chunk),
+                            close (the whole body, the connection's close ends it).
+                            With --cut or --cut-reload a chunked reply cut there is a
+                            chunkcut one
+  --refuse-after N          /prog/file.ts: every request after the first N answers 503
 Paths:
   /vod/index.m3u8   VOD TS, 1 s segments s0..s19
   /vodfmp4/index.m3u8  the same in fMP4, with EXT-X-MAP init.mp4
@@ -169,6 +177,12 @@ if "--tls" in sys.argv:
                     "-out", tls_dir + "/cert.pem"], check=True, capture_output=True)
     TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     TLS.load_cert_chain(tls_dir + "/cert.pem", tls_dir + "/key.pem")
+FRAMING = None
+if "--framing" in opt:
+    how_, suffixes_ = opt["--framing"].split(":")
+    FRAMING = (how_, tuple(suffixes_.split(",")))
+REFUSE_AFTER = int(opt["--refuse-after"]) if "--refuse-after" in opt else None
+prog_requests = 0
 PORTS = [int(sys.argv[1])] + ([int(opt["--second-port"])] if "--second-port" in opt else [])
 init_requests = 0
 livefmp4_requests = 0
@@ -278,6 +292,9 @@ class H(BaseHTTPRequestHandler):
 
     def send(self, code, body=b"", ctype="application/octet-stream", stall=None, cut=False,
              length=None, trunc=None):
+        if FRAMING and code == 200 and self.path.split("?")[0].endswith(FRAMING[1]):
+            how = "chunkcut" if cut and FRAMING[0] == "chunked" else FRAMING[0]
+            return self.send_framed(body, ctype, how)
         if trunc:
             # no length: the body ends where the connection closes
             self.send_response(code)
@@ -327,6 +344,31 @@ class H(BaseHTTPRequestHandler):
             log("  sent %d of %d %s" % (sent, len(body), self.path))
         else:
             self.wfile.write(body)
+
+    def send_framed(self, body, ctype, how):
+        # a reply without a Content-Length (--framing), then the connection closes
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        if how == "close":
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        part = body if how == "chunked" else body[:len(body) // 2]
+        for k in range(0, len(part), 4096):
+            size = len(part[k:k + 4096])
+            if how == "chunkhalf" and k + 4096 >= len(part):
+                size += 100
+            self.wfile.write(b"%X\r\n" % size + part[k:k + 4096])
+            if size == len(part[k:k + 4096]):
+                self.wfile.write(b"\r\n")
+        if how == "chunked":
+            self.wfile.write(b"0\r\n\r\n")
+        else:
+            log("  %s after %d of %d bytes" % (how, len(part), len(body)))
 
     def send_chunked(self, body, ctype, stall=None):
         # chunked transfer encoding; a stall after BYTES falls between the two
@@ -479,7 +521,7 @@ class H(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def route(self, p):
-        global init_requests, livefmp4_requests, vod_init_requests, aes_init_seq, live_requests
+        global prog_requests, init_requests, livefmp4_requests, vod_init_requests, aes_init_seq, live_requests
         mpegurl = "application/vnd.apple.mpegurl"
         if p == "/live/master.m3u8":
             return self.send(200, b"#EXTM3U\n"
@@ -674,6 +716,11 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, body, "video/mp2t", stall, cut=p.startswith("/vod/") and n == CUT,
                              trunc=trunc)
         if p == "/prog/file.ts":
+            with lock:
+                prog_requests += 1
+                k = prog_requests
+            if REFUSE_AFTER is not None and k > REFUSE_AFTER:
+                return self.send(503, b"busy", "text/plain")
             body = b"".join(open(os.path.join(D, "ts", "s%d.ts" % n), "rb").read() for n in range(5))
             return self.send(200, body, "video/mp2t", cut=CUT is not None)
         if p.startswith("/rd/"):
