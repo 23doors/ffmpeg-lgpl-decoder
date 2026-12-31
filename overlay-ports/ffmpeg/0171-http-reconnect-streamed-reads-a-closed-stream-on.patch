@@ -10,16 +10,20 @@ With reconnect_streamed such a close is premature again, as it was. A chunked
 reply's last chunk is its end either way, and without the option (HLS
 playlists, segments, keys) the close is the end.
 
-A playlist (an mpegurl content type) ends there with the option too: one at
-an address without .m3u8, as IPTV portals serve, is known as HLS only once it
-is read, so the caller opens it with the options of a stream; it was asked
-for again and again and never opened.
+A playlist (an mpegurl content type) of which data came is never asked for
+from byte 0 again, whatever ended the read: closed on it ends there, cut it
+fails with EIO, and reconnect_at_eof does not repeat it. One at an address
+without .m3u8, as IPTV portals serve, is known as HLS only once it is read, so
+the caller opens it with the options of a stream; it was asked for again and
+again and never opened (a chunked one cut before its last chunk also before
+0170). A connection that fails before the first byte still reconnects. A
+playlist labelled as anything else is still taken for a stream.
 
 diff --git a/libavformat/http.c b/libavformat/http.c
-index 2f88237..127707f 100644
+index 2f88237..6da8496 100644
 --- a/libavformat/http.c
 +++ b/libavformat/http.c
-@@ -2306,10 +2306,15 @@ retry:
+@@ -2306,10 +2306,17 @@ retry:
          uint64_t target = h->is_streamed ? 0 : s->off;
          uint64_t file_end = requested_end(s);
          /* Unknown length: a clean close is EOF. A transport error still
@@ -27,9 +31,11 @@ index 2f88237..127707f 100644
 +         * means bytes are missing, so reconnect can recover them. With
 +         * reconnect_streamed so does the close of a reply that is not
 +         * chunked: a live stream (radio) the server dropped looks the same.
-+         * A playlist is no such stream, it ends there. */
++         * A playlist that came is no such stream, it ends there. */
++        bool got_playlist = s->off > 0 && s->mime_type &&
++                            av_stristr(s->mime_type, "mpegurl");
 +        bool may_be_live = s->reconnect_streamed && s->chunksize == UINT64_MAX &&
-+                           !(s->mime_type && av_stristr(s->mime_type, "mpegurl"));
++                           !got_playlist;
          bool is_premature = file_end > 0 && s->off < file_end &&
                              (file_end != UINT64_MAX ||
 -                             read_ret != AVERROR_EOF);
@@ -37,3 +43,31 @@ index 2f88237..127707f 100644
  
          if (read_ret == AVERROR_EXIT)
              break;
+@@ -2336,19 +2343,19 @@ retry:
+          * ranges) was cut after data came: a reconnect would ask for it
+          * from byte 0 again, and what came again would follow what was
+          * read, cut at the same byte without end if the cut stays. End the
+-         * read with an error instead; a stream without a size, or with a
+-         * placeholder one (a live stream), still reconnects, its bytes do
+-         * not repeat. */
+-        if (h->is_streamed && s->off > 0 && s->filesize != UINT64_MAX &&
+-            !fake_live_length(s) && is_premature) {
+-            av_log(h, AV_LOG_WARNING, "Body cut at %"PRIu64" of %"PRIu64" bytes and the "
++         * read with an error instead, a playlist's of any size too; another
++         * stream without a size, or with a placeholder one (a live stream),
++         * still reconnects, its bytes do not repeat. */
++        if (h->is_streamed && s->off > 0 && is_premature &&
++            (got_playlist || (s->filesize != UINT64_MAX && !fake_live_length(s)))) {
++            av_log(h, AV_LOG_WARNING, "Body cut at %"PRIu64" bytes and the "
+                    "server cannot resume it: not reconnecting, error=%s.\n",
+-                   s->off, s->filesize, av_err2str(read_ret));
++                   s->off, av_err2str(read_ret));
+             return AVERROR(EIO);
+         }
+ 
+         if (!(s->reconnect && is_premature) &&
+-            !(s->reconnect_at_eof && read_ret == AVERROR_EOF)) {
++            !(s->reconnect_at_eof && read_ret == AVERROR_EOF && !got_playlist)) {
+             if (is_premature)
+                 return AVERROR(EIO);
+             else

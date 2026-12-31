@@ -171,7 +171,8 @@ vcpkg_from_github(
         # http: a reply without a length ends with its last chunk or, without
         # chunks, with the connection (0142 made that an EIO: no such HLS
         # playlist could be opened); own: with reconnect_streamed the closed
-        # one still reconnects (radio).
+        # one still reconnects (radio), a playlist never from byte 0 after
+        # data came.
         0170-http-6865eb18f8-treat-unknown-length-clean-EOF-as-EOF.patch
         0171-http-reconnect-streamed-reads-a-closed-stream-on.patch
 )
