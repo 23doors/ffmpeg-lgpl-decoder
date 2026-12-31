@@ -3,11 +3,16 @@ hls: pass the caller's reconnect options to the playlist and segment requests
 The hls demuxer opens its playlist reloads and segment requests with the
 options ffio_copy_url_options() copies from the master playlist's connection:
 headers, cookies, proxy, referer, rw_timeout and icy. A caller's reconnect,
-reconnect_streamed, reconnect_on_network_error, reconnect_on_http_error,
-reconnect_delay_max, reconnect_max_retries and reconnect_delay_total_max
+reconnect_on_network_error, reconnect_on_http_error, reconnect_delay_max,
+reconnect_max_retries and reconnect_delay_total_max
 reached only the first request, so a live playlist reload or a segment request
 that hit a 5xx or a dropped connection was not retried at the http level.
 reconnect_at_eof stays out: every segment request ends at EOF.
+reconnect_streamed stays out too: it reads a stream without a length on from a
+new request when the server closes it (a radio station), and a playlist,
+segment, init section or key sent that way is a whole file, asked for again
+and again. A caller sets it for an address it does not know as HLS yet. A cut
+segment from a server with ranges is resumed without it.
 The list is the demuxer's own copy of ffio_copy_url_options()'s loop, kept
 in hls.c for the pack; an upstream change would rather add the names to that
 list in aviobuf.c, which dash would share.
@@ -32,18 +37,19 @@ index 6957450..b85d061 100644
      int seg_max_retry;
      AVIOContext *playlist_pb;
      HLSCryptoContext  crypto_ctx;
-@@ -715,6 +716,46 @@ static int is_native_http(AVIOContext *pb)
+@@ -715,6 +716,47 @@ static int is_native_http(AVIOContext *pb)
  #endif
  }
  
 +/* The reconnect options set on the connection the demuxer was opened with, for
 + * the playlist reloads and segment requests it opens itself:
 + * ffio_copy_url_options() passes on only the headers, cookies and timeouts.
-+ * reconnect_at_eof stays out, as every segment request ends at EOF. */
++ * reconnect_at_eof stays out, as every segment request ends at EOF, and so
++ * does reconnect_streamed: each of them is a whole file, not a live stream. */
 +static int copy_reconnect_options(AVIOContext *pb, AVDictionary **avio_opts)
 +{
 +    static const char *const opts[] = {
-+        "reconnect", "reconnect_streamed", "reconnect_on_network_error",
++        "reconnect", "reconnect_on_network_error",
 +        "reconnect_on_http_error", "reconnect_delay_max",
 +        "reconnect_max_retries", "reconnect_delay_total_max", NULL };
 +    uint8_t *buf = NULL;
