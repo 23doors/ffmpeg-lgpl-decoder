@@ -44,10 +44,15 @@ usage: server.py PORT [options]
                             Content-Length, a new connection for each. HOW: chunked
                             (up to the last chunk), chunkcut (half the body in whole
                             chunks, no last chunk), chunkhalf (cut inside a chunk),
-                            close (the whole body, the connection's close ends it).
+                            chunktail (all of it, only the blank line after the last
+                            chunk missing), close (the whole body, the connection's
+                            close ends it), late (close, the first reply without a byte
+                            of its body).
                             With --cut or --cut-reload a chunked reply cut there is a
                             chunkcut one
   --refuse-after N          /prog/file.ts: every request after the first N answers 503
+  --max-requests N          the server exits at request N + 1: a client that asks without
+                            end fails
 Paths:
   /vod/index.m3u8   VOD TS, 1 s segments s0..s19
   /vodfmp4/index.m3u8  the same in fMP4, with EXT-X-MAP init.mp4
@@ -99,6 +104,8 @@ Paths:
                     Found", ok "HTTP/1.1 200 OK", bare "HTTP/1.1 200", glued
                     "HTTP/1.1 200OK", long "HTTP/1.1 2000 OK", digx "HTTP/1.1 20x OK",
                     sign "HTTP/1.1 200+OK")
+  /rdh/file.ts?h=HEADER  a redirect (302) with that header to /bare/file.ts
+  /bare/file.ts     /prog/file.ts's bytes with no header but "Connection: close"
   /badrange/file.ts a 206 with "Content-Range: bytes 100-50/4096"
   /range/file.ts    /prog/file.ts with byte ranges (a Range gets 206), kept alive;
                     query flags chunked, close, conn=V, star, loc, noranges, fail,
@@ -183,6 +190,9 @@ if "--framing" in opt:
     FRAMING = (how_, tuple(suffixes_.split(",")))
 REFUSE_AFTER = int(opt["--refuse-after"]) if "--refuse-after" in opt else None
 prog_requests = 0
+framed_requests = 0
+MAX_REQUESTS = int(opt["--max-requests"]) if "--max-requests" in opt else None
+requests = 0
 PORTS = [int(sys.argv[1])] + ([int(opt["--second-port"])] if "--second-port" in opt else [])
 init_requests = 0
 livefmp4_requests = 0
@@ -347,17 +357,21 @@ class H(BaseHTTPRequestHandler):
 
     def send_framed(self, body, ctype, how):
         # a reply without a Content-Length (--framing), then the connection closes
+        global framed_requests
+        with lock:
+            framed_requests += 1
+            first = framed_requests == 1
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Connection", "close")
         self.close_connection = True
-        if how == "close":
+        if how in ("close", "late"):
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(b"" if how == "late" and first else body)
             return
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        part = body if how == "chunked" else body[:len(body) // 2]
+        part = body if how in ("chunked", "chunktail") else body[:len(body) // 2]
         for k in range(0, len(part), 4096):
             size = len(part[k:k + 4096])
             if how == "chunkhalf" and k + 4096 >= len(part):
@@ -367,6 +381,8 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(b"\r\n")
         if how == "chunked":
             self.wfile.write(b"0\r\n\r\n")
+        elif how == "chunktail":
+            self.wfile.write(b"0\r\n")
         else:
             log("  %s after %d of %d bytes" % (how, len(part), len(body)))
 
@@ -475,6 +491,12 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         # a request through a proxy names the whole URL: served as the path
         # (this server is the proxy and the origin)
+        global requests
+        with lock:
+            requests += 1
+            if MAX_REQUESTS is not None and requests > MAX_REQUESTS:
+                log("too many requests")
+                os._exit(1)
         proxied = self.path.startswith("http://")
         if proxied:
             parts = self.path.split("/", 3)
@@ -740,6 +762,15 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if p == "/rdh/file.ts":
+            # ?h=HEADER: a redirect with that header to /bare/file.ts
+            q = urllib.parse.parse_qs(self.path.split("?", 1)[1])
+            return self.send_raw("HTTP/1.1 302 Found",
+                                 ["Location: /bare/file.ts", "Content-Length: 0", "Connection: close"] + q["h"], b"")
+        if p == "/bare/file.ts":
+            # a stream whose reply says nothing about itself, up to the close
+            body = b"".join(open(os.path.join(D, "ts", "s%d.ts" % n), "rb").read() for n in range(5))
+            return self.send_raw("HTTP/1.1 200 OK", ["Connection: close"], body)
         if p.startswith("/status/"):
             # /status/KIND: a reply whose status line is KIND's, 4096 bytes
             # of file.ts, the connection closed after them

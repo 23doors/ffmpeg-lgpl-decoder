@@ -1,5 +1,5 @@
 #!/bin/sh
-# The fixture checks of patches 0098-0121, 0163 and 0169-0171 (and the I54 trace) against a
+# The fixture checks of patches 0098-0121, 0163 and 0169-0173 (and the I54 trace) against a
 # harness built by setup.sh. Each check prints PASS or FAIL; the exit status
 # is the number of failures. With the series only up to 0097
 # (setup.sh WORKDIR 0097) all fail but xo-ipv6 (without 0104 the headers go
@@ -28,7 +28,10 @@
 # every reload, and not logged). framing: up to 0169 the playlists sent
 # without a length up to the close fail from 0118 on, the chunked ones from
 # 0142 on, and fr-pl-streamed-close (asked for without end);
-# fr-rec-close and fr-gone-close fail with 0170 alone (0171).
+# fr-rec-close and fr-gone-close fail with 0170 alone (0171). The
+# fr-*-streamed-* ones ask without end (--max-requests fails them) where
+# 0070 passes reconnect_streamed on or 0171 excepts a playlist's clean end
+# only; fr-not-eof-star fails up to 0171, fr-redirect-* up to 0172.
 #
 # usage: tests/hls/check.sh WORKDIR [CHECK...]
 #   checks: b19 b20 trunc chunk-trailer sidx id3 i51 i52 bad-map vod-init init-dedup init-cut
@@ -967,7 +970,7 @@ check_vswitch() { # 0113-0116: a video playlist needed anew starts at its segmen
     result afresh-late-audio "late discards, a -> a2 during playback: a2 at the position ($(first afresh-late-audio 1)), its packets a's (crc $got, $want)" $ok
 }
 
-check_framing() { # 0170 (6865eb18f8), 0171: replies without a Content-Length
+check_framing() { # 0070, 0170 (6865eb18f8), 0171-0173: replies without a Content-Length
     # a reply that ends with its last chunk, or (neither a length nor
     # chunks) with the connection, is whole: 0142 made its end an EIO, and
     # with 0118 no playlist sent so could be opened
@@ -982,7 +985,7 @@ check_framing() { # 0170 (6865eb18f8), 0171: replies without a Content-Length
     # whole NAME REF HOW:SUFFIX PATH FILE OPTIONS...: played as the reference, FILE asked for once
     whole() {
         n=$1; ref=$2; fr=$3; path=$4; file=$5; shift 5
-        run "$n" "--framing $fr" "$path" -q -maxtime 15 "$@"
+        run "$n" "--max-requests 200 --framing $fr" "$path" -q -maxtime 15 "$@"
         same "$n" "$ref" && [ "$(gets "$n" "$file")" = 1 ]
         ok=$?
         result "$n" "$fr: all packets ($(field "$n" s0) of $(field "$ref" s0)), $file asked for once ($(gets "$n" "$file")), $(grep '^end\|^open\|^maxtime' "$OUT/$n.log" | head -1)" $ok
@@ -1006,6 +1009,34 @@ check_framing() { # 0170 (6865eb18f8), 0171: replies without a Content-Length
     # nor a playlist the server closed on (0171: it is no radio stream), as a
     # caller that knows the address is HLS only once it was read asks for it
     whole fr-pl-streamed-close fr-ref close:.m3u8 /vod/index.m3u8 /vod/index.m3u8 $RMPO
+    # nor one cut (0171), whatever ended the read: at an address without
+    # .m3u8 a caller learns only from the reply that it is no radio stream
+    for how in chunkcut chunkhalf chunktail; do
+        run fr-pl-streamed-$how "--max-requests 100 --framing $how:.m3u8" /vod/index.m3u8 -q -maxtime 15 $RMPO
+        n=$(gets fr-pl-streamed-$how /vod/index.m3u8)
+        grep -q '^open failed: Input/output error' "$OUT/fr-pl-streamed-$how.log" && [ "$n" = 1 ]
+        ok=$?
+        result fr-pl-streamed-$how "a cut playlist with reconnect_streamed: asked for once ($n), $(grep '^open\|^end' "$OUT/fr-pl-streamed-$how.log" | head -1)" $ok
+    done
+    # nor with reconnect_at_eof
+    whole fr-pl-ateof fr-ref chunked:.m3u8 /vod/index.m3u8 /vod/index.m3u8 $RMPO -o reconnect_at_eof=1
+    # one whose connection closed before the first byte is asked for again
+    run fr-pl-streamed-late "--max-requests 100 --framing late:.m3u8" /vod/index.m3u8 -q -maxtime 15 $RMPO
+    n=$(gets fr-pl-streamed-late /vod/index.m3u8)
+    same fr-pl-streamed-late fr-ref && [ "$n" = 2 ]
+    ok=$?
+    result fr-pl-streamed-late "a playlist whose first reply had no byte: asked for again ($n requests), $(grep '^open\|^end' "$OUT/fr-pl-streamed-late.log" | head -1)" $ok
+    # 0070: the first open's reconnect_streamed is not for what the playlist
+    # lists, each of those is a whole file
+    whole fr-seg-streamed-close fr-ref close:.ts /vod/index.m3u8 /vod/s0.ts $RMPO
+    whole fr-init-streamed-close fr-fmp4-ref close:.mp4 /vodfmp4/index.m3u8 /vodfmp4/init.mp4 $RMPO
+    whole fr-key-streamed-close fr-aes-ref close:.bin /aes/index.m3u8 /aes/key.bin $RMPO
+    # a cut init section fails at once, as with the options for HLS
+    run fr-init-streamed-cut "--max-requests 100 --framing chunktail:.mp4" /vodfmp4/index.m3u8 -q -maxtime 15 $RMPO
+    n=$(gets fr-init-streamed-cut /vodfmp4/init.mp4)
+    grep -q '^open failed: Input/output error' "$OUT/fr-init-streamed-cut.log" && [ "$n" = 1 ]
+    ok=$?
+    result fr-init-streamed-cut "a cut init section asked for once ($n), $(grep '^open\|^end' "$OUT/fr-init-streamed-cut.log" | head -1)" $ok
     # a chunked playlist cut before its last chunk still fails the load
     # (0118, 0100), a live reload is retried and its list kept
     for how in chunkcut chunkhalf; do
@@ -1072,16 +1103,32 @@ check_framing() { # 0170 (6865eb18f8), 0171: replies without a Content-Length
     ok=$?
     result fr-ateof "reconnect_at_eof: asked again at the last chunk ($req requests), $(hread fr-ateof 1)" $ok
     # 0142 holds without a length too: a read with no connection after a
-    # failed seek is an error, not the end
-    runh fr-not-eof "" "/range/file.ts?chunked=1&close=1&fail=1" -direct -o multiple_requests=1 r:140000 s:1000 r:100
-    ! hread fr-not-eof 2 | grep -q 'end=eof' || [ "$(hread fr-not-eof 2 | sed 's/.* got \([0-9]*\) .*/\1/')" -gt 0 ]
-    ok=$?
-    result fr-not-eof "chunked, a failed seek: the read is no clean end ($(hread fr-not-eof 2))" $ok
+    # failed seek is an error, not the end (0172), whether a reply told the
+    # total (Content-Range) or not (star)
+    for star in 0 1; do
+        n=fr-not-eof; [ $star = 0 ] || n=fr-not-eof-star
+        q="chunked=1&close=1&fail=1"; [ $star = 0 ] || q="$q&star=1"
+        runh $n "--max-requests 100" "/range/file.ts?$q" -direct -o multiple_requests=1 -o short_seek_size=524288 r:140000 s:1000 r:100
+        grep -q '^seek 1000 ret=Server returned 5XX' "$OUT/$n.log" &&
+            hread $n 1 | grep -q 'got 140000 .* end=ok' && hread $n 2 | grep -q 'got 0 .* end=Input/output error'
+        ok=$?
+        result $n "chunked, a failed seek ($(grep '^seek' "$OUT/$n.log")): the read is no clean end ($(hread $n 2))" $ok
+    done
     # a known size that stops short is an error, after a failed seek too
     runh fr-short "--cut 0" "/range/file.ts?fail=1" -direct r:1000 s:50000 ra
     hread fr-short 2 | grep -q 'end=Input/output error'
     ok=$?
     result fr-short "a known size cut after a failed seek: EIO ($(hread fr-short 2))" $ok
+    # a redirect's headers are not its target's (0173): a stream behind one
+    # that said nothing of itself is read on when the server closes it
+    for h in Content-Type:%20application/x-mpegURL Accept-Ranges:%20bytes Icy-MetaInt:%201000; do
+        n=fr-redirect-$(echo "${h%%:*}" | tr A-Z a-z)
+        runh $n "--max-requests 100" "/rdh/file.ts?h=$h" -direct $PROGO r:$((size + 1000))
+        req=$(gets $n /bare/file.ts)
+        hread $n 1 | grep -q "got $((size + 1000)) .* end=ok" && [ "$req" = 2 ]
+        ok=$?
+        result $n "a redirect with ${h%%:*}: its target read on from a new request ($req), $(hread $n 1)" $ok
+    done
 }
 
 CHECKS=${*:-b19 b20 trunc chunk_trailer sidx id3 i51 i52 bad_map vod_init init_dedup init_cut headers_origin i54 cut_body vswitch deselect disp conn_host cookies status_line bad_range crlf http_reply xstart mov_seek_refused framing}
