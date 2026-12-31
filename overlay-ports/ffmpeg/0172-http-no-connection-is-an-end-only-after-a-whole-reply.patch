@@ -1,0 +1,41 @@
+http: a read without a connection is the end only after a whole reply
+
+0170 (upstream 6865eb18f8) returns AVERROR_EOF from a read that finds no
+connection when the length is unknown. That is right after a chunked reply's
+last chunk, where http closed the connection itself, but a seek whose request
+failed leaves no connection either: the read after it was a clean end in the
+middle of a file, where 0142 gave EIO.
+
+Record the last chunk also when the connection is closed on it, and take a
+missing connection for the end only then, or when all of a known length came.
+
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 6da8496..1e9ef35 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -2145,9 +2145,8 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+                         continue;    /* a trailer field: skipped */
+                     more = chunked_reply_continues(s);
+                     s->chunk_trailer = 0;
+-                    if (s->multiple_requests) {
+-                        s->chunkend = !more;
+-                    } else {
++                    s->chunkend = !more;
++                    if (!s->multiple_requests) {
+                         av_log(h, AV_LOG_DEBUG, "Last chunk received, closing conn\n");
+                         ffurl_closep(&s->hd);
+                     }
+@@ -2284,9 +2283,11 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+         return AVERROR_EOF;
+ 
+     if (!s->hd) {
++        /* The end only if all of a known length, or the last chunk, came:
++         * a failed seek leaves no connection either. */
+         uint64_t file_end = requested_end(s);
+-        return file_end != UINT64_MAX && s->off < file_end
+-               ? AVERROR(EIO) : AVERROR_EOF;
++        bool complete = file_end != UINT64_MAX ? s->off >= file_end : s->chunkend;
++        return complete ? AVERROR_EOF : AVERROR(EIO);
+     }
+ 
+     if (s->end_chunked_post && !s->end_header) {

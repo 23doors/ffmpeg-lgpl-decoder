@@ -175,6 +175,8 @@ vcpkg_from_github(
         # data came.
         0170-http-6865eb18f8-treat-unknown-length-clean-EOF-as-EOF.patch
         0171-http-reconnect-streamed-reads-a-closed-stream-on.patch
+        # own: a read after a failed seek is an error without a length too
+        0172-http-no-connection-is-an-end-only-after-a-whole-reply.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
