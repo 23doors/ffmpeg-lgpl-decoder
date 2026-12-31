@@ -1,0 +1,56 @@
+http: a redirect's headers are not its target's
+
+What a reply says of itself was kept for the next one that says nothing: a
+stream behind a redirect with "Content-Type: application/x-mpegURL" was a
+playlist to 0171 and not read on when the server closed it, one behind a
+redirect with "Accept-Ranges: bytes" was resumed with a Range its server does
+not know, until the tries were spent, and one behind a redirect with an
+"Icy-MetaInt" lost bytes as metadata it does not carry.
+
+Clear the content type for each reply, and the other two when a redirect is
+followed. When the request fails in the end (a seek, which may go on with the
+old reply) these two are as before it.
+
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 1e9ef35..a4bcc07 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -566,6 +566,8 @@ static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof)
+     uint64_t off = s->off;
+     uint64_t filesize = s->filesize;
+     uint64_t oc_filesize = s->oc_filesize;
++    uint64_t icy_metaint = s->icy_metaint;
++    int is_streamed = h->is_streamed;
+     char *cached;
+ 
+ redo:
+@@ -668,6 +670,11 @@ redo:
+         s->new_location = NULL;
+         s->nb_redirects++;
+ 
++        /* Icy-MetaInt and Accept-Ranges are for the reply they came with. */
++        s->icy_metaint = 0;
++        if (s->seekable == -1)
++            h->is_streamed = 1;
++
+         /* Restart the authentication process with the new target, which
+          * might use a different auth mechanism. */
+         memset(&s->auth_state, 0, sizeof(s->auth_state));
+@@ -680,6 +687,9 @@ fail:
+     s->off = off;
+     s->filesize = filesize;
+     s->oc_filesize = oc_filesize;
++    /* a failed seek may go on with the old reply */
++    s->icy_metaint = icy_metaint;
++    h->is_streamed = is_streamed;
+     if (s->hd)
+         ffurl_closep(&s->hd);
+     if (ret < 0)
+@@ -1789,6 +1799,7 @@ static int http_read_header(URLContext *h)
+     int err = 0, http_err = 0;
+ 
+     av_freep(&s->new_location);
++    av_freep(&s->mime_type);
+     s->expires = 0;
+     s->chunksize = UINT64_MAX;
+     s->chunk_line_len = 0;

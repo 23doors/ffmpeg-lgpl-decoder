@@ -175,8 +175,10 @@ vcpkg_from_github(
         # data came.
         0170-http-6865eb18f8-treat-unknown-length-clean-EOF-as-EOF.patch
         0171-http-reconnect-streamed-reads-a-closed-stream-on.patch
-        # own: a read after a failed seek is an error without a length too
+        # own: a read after a failed seek is an error without a length too;
+        # a redirect's Content-Type, Accept-Ranges and Icy-MetaInt end with it
         0172-http-no-connection-is-an-end-only-after-a-whole-reply.patch
+        0173-http-a-redirects-headers-are-not-its-targets.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
